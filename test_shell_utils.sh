@@ -172,6 +172,7 @@ echo -e "\n${YELLOW}Test Suite 8: Bootstrap Node PATH${NC}"
 # must be existence-gated so non-bootstrap machines are unaffected.
 TESTS_RUN=$((TESTS_RUN + 1))
 echo -n "  dot.bashrc appends (not prepends) bootstrap's node dir: "
+# shellcheck disable=SC2016  # literal pattern: the $ must not expand
 if grep -qE 'export PATH="\$PATH:\$_mozbuild_node_dir"' "$SCRIPT_DIR/dot.bashrc"; then
     test_pass
 else
@@ -180,6 +181,7 @@ fi
 
 TESTS_RUN=$((TESTS_RUN + 1))
 echo -n "  bootstrap node dir is existence-gated: "
+# shellcheck disable=SC2016  # literal pattern: the $ must not expand
 if grep -qE '\[ -d "\$_mozbuild_node_dir" \]' "$SCRIPT_DIR/dot.bashrc"; then
     test_pass
 else
@@ -188,6 +190,7 @@ fi
 
 TESTS_RUN=$((TESTS_RUN + 1))
 echo -n "  MOZBUILD_STATE_PATH is honored: "
+# shellcheck disable=SC2016  # literal pattern: the $ must not expand
 if grep -q 'MOZBUILD_STATE_PATH:-\$HOME/.mozbuild' "$SCRIPT_DIR/dot.bashrc"; then
     test_pass
 else
