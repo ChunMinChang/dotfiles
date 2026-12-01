@@ -1773,6 +1773,66 @@ class TestInstallFirefoxCodex(unittest.TestCase):
         )
 
 
+class TestFirefoxInitMissingMozbuild(unittest.TestCase):
+    """A fresh machine has no ~/.mozbuild until `./mach bootstrap` runs.
+
+    Regression guard: link() raised FileNotFoundError and aborted setup.
+    """
+
+    def test_missing_mozbuild_warns_continues_and_reminds(self):
+        with tempfile.TemporaryDirectory() as home:
+            bashrc = os.path.join(home, ".bashrc")
+            open(bashrc, "w").close()
+            machrc = os.path.join(home, ".mozbuild", "machrc")
+            cfg = {"DOTFILES_MACHRC_PATH": machrc}
+            before = list(setup.POST_SETUP_REMINDERS)
+            try:
+                with patch.object(setup, "get_config", return_value=cfg), patch.object(
+                    setup, "HOME_DIR", home
+                ):
+                    result = setup.firefox_init(None)
+                self.assertIsNot(result, False)
+                self.assertFalse(os.path.lexists(machrc))
+                self.assertFalse(os.path.exists(os.path.dirname(machrc)))
+                self.assertIn("alias.sh", open(bashrc).read())
+                self.assertEqual(len(setup.POST_SETUP_REMINDERS), len(before) + 1)
+                self.assertIn("mach bootstrap", setup.POST_SETUP_REMINDERS[-1])
+            finally:
+                setup.POST_SETUP_REMINDERS[:] = before
+
+
+class TestLinkMissingParent(unittest.TestCase):
+    """link() skips with a reminder, instead of raising, if the parent is absent."""
+
+    def test_link_skips_and_reminds(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "src")
+            open(src, "w").close()
+            target = os.path.join(d, "missing", "t")
+            before = list(setup.POST_SETUP_REMINDERS)
+            try:
+                self.assertIsNone(setup.link(src, target, None, "Do X."))
+                self.assertFalse(os.path.lexists(target))
+                self.assertFalse(os.path.exists(os.path.dirname(target)))
+                self.assertEqual(len(setup.POST_SETUP_REMINDERS), len(before) + 1)
+                self.assertIn("Do X.", setup.POST_SETUP_REMINDERS[-1])
+            finally:
+                setup.POST_SETUP_REMINDERS[:] = before
+
+
+class TestReminders(unittest.TestCase):
+    def test_print_warning_remind_queues_once(self):
+        before = list(setup.POST_SETUP_REMINDERS)
+        try:
+            with patch("builtins.print"):
+                setup.print_warning("a", remind="do X")
+                setup.print_warning("b", remind="do X")
+                setup.print_warning("c")
+            self.assertEqual(setup.POST_SETUP_REMINDERS, before + ["do X"])
+        finally:
+            setup.POST_SETUP_REMINDERS[:] = before
+
+
 class TestMozillaInitSymlinkGate(unittest.TestCase):
     """The symlink gate must only block the steps that create symlinks.
 

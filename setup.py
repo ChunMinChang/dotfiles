@@ -103,6 +103,19 @@ DRY_RUN = False  # Set to True with --dry-run flag
 # fires once per setup.py run (e.g. --all).
 _SYMLINK_CHECK_DONE = None
 
+# Follow-up steps the user must do by hand after setup finishes. Steps that
+# skip something non-fatal (e.g. a missing ~/.mozbuild) append here and
+# show_setup_summary() prints them last, where they won't scroll away.
+POST_SETUP_REMINDERS = []
+
+
+def add_reminder(text):
+    """Queue a follow-up for the end-of-run summary (duplicates collapse, so
+    several steps skipped for one root cause, like a missing cargo, yield one
+    reminder)."""
+    if text not in POST_SETUP_REMINDERS:
+        POST_SETUP_REMINDERS.append(text)
+
 # Configuration paths loaded from config.sh
 CONFIG = None  # Lazy-loaded config dictionary
 
@@ -477,7 +490,17 @@ def ensure_symlink_capability():
 
 
 # Symbolically link source to target
-def link(source, target, tracker=None):
+def link(source, target, tracker=None, missing_parent_hint=None):
+    """Symlink ``target`` -> ``source``.
+
+    Returns True on success, False on failure, and None when skipped because
+    the target's parent directory doesn't exist (typically a directory some
+    other tool creates, like ~/.mozbuild). That case warns, records a
+    reminder for the end-of-run summary and lets setup continue; we don't
+    create the directory ourselves. ``missing_parent_hint`` says what the
+    user should do about it; callers that own the directory should create
+    it before calling.
+    """
     print_verbose("link() called: source={}, target={}".format(source, target))
 
     # Validate source exists before creating symlink
@@ -489,6 +512,23 @@ def link(source, target, tracker=None):
         return False
 
     print_verbose("Source exists: True")
+
+    parent = os.path.dirname(target)
+    if not os.path.isdir(parent):
+        print_warning(
+            "{} does not exist; skipping link {}".format(parent, target)
+        )
+        add_reminder(
+            "{} was not linked because {} does not exist. {}".format(
+                target,
+                parent,
+                missing_parent_hint
+                or "Create it, then re-run setup.py for this step.",
+            )
+        )
+        print_verbose("link() returning: None (target parent missing)")
+        return None
+
     print_verbose("Checking if target is a symlink: {}".format(target))
 
     old_target = None
@@ -1008,8 +1048,11 @@ def print_hint(message):
     print(colors.HINT + message + colors.END + "\n")
 
 
-def print_warning(message):
+def print_warning(message, remind=None):
+    """Print a warning; ``remind`` also queues it for the final summary."""
     print(colors.WARNING + "WARNING: " + message + colors.END + "\n")
+    if remind:
+        add_reminder(remind)
 
 
 def print_fail(message):
@@ -1203,7 +1246,7 @@ def bash_link(tracker=None):
             else:
                 # For all other files (settings_*), create symlinks as usual
                 result = link(src, target, tracker)
-                if not result:
+                if result is False:
                     errors.append("Failed to link {}".format(f))
 
     # Return True only if no errors (skipped files are user choice, not errors)
@@ -1364,7 +1407,17 @@ def firefox_init(tracker=None):
     machrc = config["DOTFILES_MACHRC_PATH"]
     if os.path.islink(machrc) or not os.path.exists(machrc):
         path = os.path.join(BASE_DIR, "mozilla", "firefox", "machrc")
-        if not link(path, machrc, tracker):
+        # ~/.mozbuild is created by `./mach bootstrap`, so on a fresh
+        # machine it is absent; link() then warns and skips (None).
+        if link(
+            path,
+            machrc,
+            tracker,
+            missing_parent_hint=(
+                "Run `./mach bootstrap` in your Firefox checkout, then "
+                "re-run `python3 setup.py --mozilla firefox`."
+            ),
+        ) is False:
             return False
     else:
         # Existing regular file (e.g. created by `./mach bootstrap`).
@@ -1418,7 +1471,9 @@ def rust_init(tracker=None):
             "Skipping rust settings: {} does not exist. ".format(cargo_env)
             + "This is normal if cargo was installed without rustup "
             + "(e.g., via mozilla-build bootstrap). Run "
-            + "`./mach bootstrap.py` under firefox if you need rustup."
+            + "`./mach bootstrap.py` under firefox if you need rustup.",
+            remind="Run `./mach bootstrap` in your Firefox checkout if you "
+            "need rustup/cargo, then re-run `python3 setup.py --mozilla rust`.",
         )
         return None  # Skipped, not failure
 
@@ -2258,7 +2313,8 @@ def _install_cargo_tool(
             f"Skipping {display_name}: cargo not found on PATH. "
             "Install Rust (re-run --mozilla rust, or via mozilla-build "
             "bootstrap) and re-run this step. Manual install command:\n"
-            f"    cargo install {' '.join(install_args)}"
+            f"    cargo install {' '.join(install_args)}",
+            remind="Install Rust (cargo), then re-run `python3 setup.py --mozilla cli-tools` to install the skipped cargo tools.",
         )
         return None
 
@@ -2483,7 +2539,8 @@ def install_profiler_cli(tracker=None):
         print_warning(
             f"Skipping {display_name}: requires npm (Node.js). "
             "Install from https://nodejs.org/ and re-run setup, or run "
-            f"`{manual_cmd}` manually later."
+            f"`{manual_cmd}` manually later.",
+            remind="Install Node.js/npm (https://nodejs.org/, or use the Node that `./mach bootstrap` unpacks), then re-run `python3 setup.py --mozilla cli-tools --dev-tools` for the skipped npm tools.",
         )
         return None
 
@@ -2597,7 +2654,13 @@ def mach_bootstrap_cli_tools_init(tracker=None):
         )
         return True
 
-    print_warning("Not installed yet: {}".format(", ".join(missing)))
+    print_warning(
+        "Not installed yet: {}".format(", ".join(missing)),
+        remind="Run `./mach bootstrap` in your Firefox checkout (answer yes to "
+        "the agentic coding tools question) to install: {}.".format(
+            ", ".join(missing)
+        ),
+    )
     print_hint(
         "Recommended: run `./mach bootstrap` in your Firefox checkout and\n"
         '  answer yes to "Will you be using agentic coding tools to work on\n'
@@ -2744,26 +2807,33 @@ def install_shellcheck(tracker=None):
         if not has_sudo:
             print_warning(
                 "Skipping shellcheck: passwordless sudo not available. "
-                "Install manually: sudo apt-get install shellcheck."
+                "Install manually: sudo apt-get install shellcheck.",
+                remind="Install shellcheck: `sudo apt-get install shellcheck`.",
             )
             return None  # Skipped
     elif is_macos():
         if not is_tool("brew"):
             print_warning(
                 "Skipping shellcheck: Homebrew not found. Install from "
-                "https://brew.sh, then run `brew install shellcheck`."
+                "https://brew.sh, then run `brew install shellcheck`.",
+                remind="Install Homebrew (https://brew.sh), then run "
+                "`brew install shellcheck`.",
             )
             return None  # Skipped
     elif is_windows():
         print_warning(
             "Skipping shellcheck: auto-install not supported on Windows. "
-            "Install via `scoop install shellcheck` or `choco install shellcheck`."
+            "Install via `scoop install shellcheck` or `choco install shellcheck`.",
+            remind="Install shellcheck via `scoop install shellcheck` or "
+            "`choco install shellcheck`.",
         )
         return None  # Skipped
     else:
         print_warning(
             "Skipping shellcheck: unsupported platform for automatic install. "
-            "See https://github.com/koalaman/shellcheck#installing"
+            "See https://github.com/koalaman/shellcheck#installing",
+            remind="Install shellcheck: "
+            "https://github.com/koalaman/shellcheck#installing",
         )
         return None  # Skipped
 
@@ -2839,7 +2909,9 @@ def install_ruff(tracker=None):
     if not is_tool("pip3"):
         print_warning(
             "Skipping ruff: pip3 not found. Install Python 3 + pip and "
-            "re-run setup, or run `pip3 install --user ruff` manually."
+            "re-run setup, or run `pip3 install --user ruff` manually.",
+            remind="Install Python 3 + pip, then re-run `python3 setup.py "
+            "--dev-tools` (or `pip3 install --user ruff`).",
         )
         return None  # Skipped
 
@@ -2899,7 +2971,9 @@ def install_black(tracker=None):
     if not is_tool("pip3"):
         print_warning(
             "Skipping black: pip3 not found. Install Python 3 + pip and "
-            "re-run setup, or run `pip3 install --user black` manually."
+            "re-run setup, or run `pip3 install --user black` manually.",
+            remind="Install Python 3 + pip, then re-run `python3 setup.py "
+            "--dev-tools` (or `pip3 install --user black`).",
         )
         return None  # Skipped
 
@@ -2960,7 +3034,8 @@ def install_markdownlint(tracker=None):
         print_warning(
             "Skipping markdownlint: requires npm (Node.js). "
             "Install from https://nodejs.org/ and re-run setup, or run "
-            "`npm install -g markdownlint-cli` manually later."
+            "`npm install -g markdownlint-cli` manually later.",
+            remind="Install Node.js/npm (https://nodejs.org/, or use the Node that `./mach bootstrap` unpacks), then re-run `python3 setup.py --mozilla cli-tools --dev-tools` for the skipped npm tools.",
         )
         return None  # Skipped
 
@@ -3638,6 +3713,11 @@ def show_setup_summary(results):
         )
     else:
         print("\n" + colors.OK + "All steps completed successfully!" + colors.END)
+
+    if POST_SETUP_REMINDERS:
+        print("\n" + colors.WARNING + "Next steps:" + colors.END)
+        for reminder in POST_SETUP_REMINDERS:
+            print("  - " + reminder)
 
 
 # ============================================================================
@@ -6231,7 +6311,8 @@ def claude_session_sync_init(tracker, dry_run=False):
     # 1. chmod +x
     os.chmod(source_script, 0o755)
 
-    # 2. Symlink
+    # 2. Symlink (~/.local/bin is ours to create, as git_init does)
+    os.makedirs(os.path.dirname(dest_bin), exist_ok=True)
     link(source_script, dest_bin, tracker)
 
     # 3. Append CLAUDE.md.template to ~/.claude/CLAUDE.md
