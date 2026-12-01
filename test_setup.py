@@ -2259,6 +2259,28 @@ class TestMozillaCliTools(unittest.TestCase):
                     self.assertEqual(parts[-1], node_dir)
                     self.assertEqual(parts[0], "/usr/bin")
 
+    def test_augment_path_adds_node_bin_when_present(self):
+        """macOS/Linux Node lives in node/bin, not node/ (regression)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "node", "bin")
+            os.makedirs(bin_dir)
+            with patch.dict(os.environ, {"MOZBUILD_STATE_PATH": tmp, "PATH": "/usr/bin"}):
+                setup._augment_path_with_mozbuild_node()
+                parts = os.environ["PATH"].split(os.pathsep)
+                self.assertIn(bin_dir, parts)
+                self.assertEqual(parts[0], "/usr/bin")
+
+    def test_augment_path_appends_cargo_bin_once(self):
+        """An installed cargo is found without sourcing ~/.cargo/env."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo_bin = os.path.join(tmp, "bin")
+            os.makedirs(cargo_bin)
+            with patch.dict(os.environ, {"CARGO_HOME": tmp, "PATH": "/usr/bin"}):
+                setup._augment_path_with_cargo_bin()
+                setup._augment_path_with_cargo_bin()
+                parts = os.environ["PATH"].split(os.pathsep)
+                self.assertEqual(parts, ["/usr/bin", cargo_bin])
+
     def test_augment_path_is_idempotent(self):
         """Re-running must not append the directory twice."""
         with tempfile.TemporaryDirectory() as tmp:

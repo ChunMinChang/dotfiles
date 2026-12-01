@@ -46,6 +46,8 @@ fi
 # _augment_path_with_mozbuild_node() in setup.py.
 _mozbuild_node_dir="${MOZBUILD_STATE_PATH:-$HOME/.mozbuild}/node"
 if [ -d "$_mozbuild_node_dir" ]; then
+  # macOS/Linux keep node and npm in node/bin; Windows in node/ itself.
+  [ -d "$_mozbuild_node_dir/bin" ] && export PATH="$PATH:$_mozbuild_node_dir/bin"
   export PATH="$PATH:$_mozbuild_node_dir"
 fi
 unset _mozbuild_node_dir

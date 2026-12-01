@@ -667,11 +667,30 @@ def _augment_path_with_mozbuild_node():
     node_dir = _mozbuild_node_dir()
     if node_dir is None:
         return
-    existing = os.environ.get("PATH", "")
-    parts = existing.split(os.pathsep) if existing else []
-    if node_dir in parts:
+    # macOS/Linux tarballs keep node and npm in node/bin; Windows puts them
+    # in node/ itself. Add whichever exist.
+    _append_to_path(os.path.join(node_dir, "bin"), must_exist=True)
+    _append_to_path(node_dir)
+
+
+def _append_to_path(directory, must_exist=False):
+    """Append ``directory`` to this process's PATH unless already there."""
+    if must_exist and not os.path.isdir(directory):
         return
-    os.environ["PATH"] = os.pathsep.join(parts + [node_dir])
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    if directory not in parts:
+        os.environ["PATH"] = os.pathsep.join(parts + [directory])
+
+
+def _augment_path_with_cargo_bin():
+    """Append cargo's bin dir to this process's PATH if it exists.
+
+    ``~/.cargo/bin`` only reaches PATH once ~/.cargo/env is sourced, which
+    the shell running setup.py may not have done -- so an installed cargo
+    looked missing and every cargo step was skipped. Appended, so a cargo
+    already on PATH wins. Idempotent.
+    """
+    _append_to_path(_cargo_bin_dir(), must_exist=True)
 
 
 def _npm_executable():
@@ -1345,10 +1364,7 @@ def _refresh_path_after_bootstrap():
     _augment_path_with_mozbuild_node().
     """
     _augment_path_with_mozbuild_node()
-    cargo_bin = _cargo_bin_dir()
-    parts = os.environ.get("PATH", "").split(os.pathsep)
-    if os.path.isdir(cargo_bin) and cargo_bin not in parts:
-        os.environ["PATH"] = os.pathsep.join(parts + [cargo_bin])
+    _augment_path_with_cargo_bin()
 
 
 def mach_bootstrap_init(firefox_dir, tracker=None):
@@ -1371,9 +1387,10 @@ def mach_bootstrap_init(firefox_dir, tracker=None):
     mach = os.path.join(firefox_dir, "mach") if firefox_dir else ""
     if not firefox_dir or not os.path.isfile(mach):
         print_warning(
-            "Skipping mach bootstrap: no `mach` found in {!r}.".format(firefox_dir),
-            remind="Clone Firefox, run `./mach bootstrap` in it, then "
-            "{}.".format(rerun),
+            "Skipping mach bootstrap: no `mach` found in {!r}. Is that the "
+            "right path to your Firefox checkout?".format(firefox_dir),
+            remind="Check the Firefox checkout path ({!r} has no `mach`; clone "
+            "Firefox first if needed), then {}.".format(firefox_dir, rerun),
         )
         return None
 
@@ -2337,6 +2354,10 @@ def _cargo_bin_dir():
     """
     cargo_home = os.environ.get("CARGO_HOME") or os.path.join(get_home_dir(), ".cargo")
     return os.path.join(cargo_home, "bin")
+
+
+# Like the Node call above: make an installed cargo visible to this process.
+_augment_path_with_cargo_bin()
 
 
 def _cli_tool_present(binary_name):
@@ -3799,7 +3820,16 @@ def show_setup_summary(results):
             + colors.END
         )
     else:
-        print("\n" + colors.OK + "All steps completed successfully!" + colors.END)
+        if POST_SETUP_REMINDERS:
+            print(
+                "\n"
+                + colors.OK
+                + "All requested steps ran, but some parts were skipped; "
+                "see Next steps below."
+                + colors.END
+            )
+        else:
+            print("\n" + colors.OK + "All steps completed successfully!" + colors.END)
 
     if POST_SETUP_REMINDERS:
         print("\n" + colors.WARNING + "Next steps:" + colors.END)
