@@ -122,7 +122,9 @@
   toolchain definition upstream at all. Both stay ours.
 - Some bootstraps (seen on macOS) leave the binary only at
   `<state dir>/<tool>/<tool>`, never copying it to cargo's bin, so
-  `_cli_tool_present()` checks that path too.
+  `_cli_tool_present()` checks that path too. `mozilla/firefox/tools.sh` (loaded only by
+  `--mozilla`) appends those dirs to PATH when the binary exists and the
+  tool isn't already reachable; bash and zsh are both tested.
 - We never look for the Firefox checkout to decide whether bootstrap
   ran — we look at where it *writes*. `_cli_tool_present()` checks PATH
   and then `_cargo_bin_dir()`, which mirrors mozboot's `cargo_home()`

@@ -206,6 +206,32 @@ else
     test_pass
 fi
 
+# Bootstrap CLI tools in <state dir>/<tool>/ are put on PATH, only if present
+# and not already reachable, in both bash and zsh.
+fake_state=$(mktemp -d)
+mkdir -p "$fake_state/searchfox-cli" "$fake_state/stmo-cli"
+printf '#!/bin/sh\n' > "$fake_state/searchfox-cli/searchfox-cli"
+chmod +x "$fake_state/searchfox-cli/searchfox-cli"
+# stmo-cli: directory exists but binary is not executable -> must be ignored
+: > "$fake_state/stmo-cli/stmo-cli"
+for sh_bin in bash zsh; do
+    command -v "$sh_bin" >/dev/null 2>&1 || continue
+    TESTS_RUN=$((TESTS_RUN + 1))
+    echo -n "  tools.sh adds existing bootstrap tool dirs to PATH ($sh_bin): "
+    # Clean PATH so tools already installed on this machine don't leak in.
+    sh_path=$(command -v "$sh_bin")
+    out=$(PATH=/usr/bin:/bin MOZBUILD_STATE_PATH="$fake_state" DOTFILES="$SCRIPT_DIR" "$sh_path" -f -c \
+        "source '$SCRIPT_DIR/mozilla/firefox/tools.sh'; echo \"\$PATH\"; command -v searchfox-cli" 2>&1)
+    if echo "$out" | head -1 | grep -qF "$fake_state/searchfox-cli" \
+        && ! echo "$out" | head -1 | grep -qF "$fake_state/stmo-cli" \
+        && echo "$out" | tail -1 | grep -qF "$fake_state/searchfox-cli/searchfox-cli"; then
+        test_pass
+    else
+        test_fail "unexpected: $out"
+    fi
+done
+rm -rf "$fake_state"
+
 # Summary
 echo -e "\n${BLUE}====================================\nTest Summary\n====================================${NC}\n"
 echo "Tests run:    $TESTS_RUN"
