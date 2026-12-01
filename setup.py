@@ -2361,7 +2361,8 @@ _augment_path_with_cargo_bin()
 
 
 def _cli_tool_present(binary_name):
-    """Check whether a CLI tool is installed, on PATH or in cargo's bin dir.
+    """Check whether a CLI tool is installed: on PATH, in cargo's bin dir, or
+    in bootstrap's toolchain dir (<state dir>/<tool>/).
 
     This is how we detect that ``./mach bootstrap`` already ran without
     knowing where the Firefox checkout is: bootstrap's ensure_cargo_tools()
@@ -2376,10 +2377,17 @@ def _cli_tool_present(binary_name):
         return True
 
     exe = binary_name + (".exe" if is_windows() else "")
-    path = os.path.join(_cargo_bin_dir(), exe)
-    if os.path.isfile(path):
-        print("{} is found in {}".format(binary_name, path))
-        return True
+    # Bootstrap copies the binary into cargo's bin dir, but its toolchain
+    # artifact is unpacked at <state dir>/<tool>/<exe>, and that is the only
+    # place some bootstraps leave it (seen on macOS). Accept either.
+    candidates = [
+        os.path.join(_cargo_bin_dir(), exe),
+        os.path.join(_mozbuild_state_dir(), binary_name, exe),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            print("{} is found in {}".format(binary_name, path))
+            return True
     return False
 
 

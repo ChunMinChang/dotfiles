@@ -120,6 +120,9 @@
   artifact is the Firefox Profiler's bundled node-tools `.js` files,
   **not** a `profiler-cli` executable; and `bmo-to-md` has no
   toolchain definition upstream at all. Both stay ours.
+- Some bootstraps (seen on macOS) leave the binary only at
+  `<state dir>/<tool>/<tool>`, never copying it to cargo's bin, so
+  `_cli_tool_present()` checks that path too.
 - We never look for the Firefox checkout to decide whether bootstrap
   ran — we look at where it *writes*. `_cli_tool_present()` checks PATH
   and then `_cargo_bin_dir()`, which mirrors mozboot's `cargo_home()`

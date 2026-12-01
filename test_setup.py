@@ -2420,6 +2420,20 @@ class TestMozillaCliTools(unittest.TestCase):
             with patch.dict(os.environ, {"CARGO_HOME": tmp}):
                 self.assertTrue(setup._cli_tool_present("webspec-index"))
 
+    @patch("setup.is_windows", return_value=False)
+    @patch("setup.is_tool", return_value=False)
+    def test_cli_tool_present_in_mozbuild_toolchain_dir(self, _tool, _win):
+        """Bootstrap may leave the binary only at <state dir>/<tool>/<tool>."""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "state", "searchfox-cli"))
+            with open(os.path.join(tmp, "state", "searchfox-cli", "searchfox-cli"), "w"):
+                pass
+            env = {"MOZBUILD_STATE_PATH": os.path.join(tmp, "state"),
+                   "CARGO_HOME": os.path.join(tmp, "nocargo")}
+            with patch.dict(os.environ, env):
+                self.assertTrue(setup._cli_tool_present("searchfox-cli"))
+                self.assertFalse(setup._cli_tool_present("socorro-cli"))
+
     @patch("setup.is_windows")
     @patch("setup.is_tool")
     def test_cli_tool_present_windows_exe_suffix(self, mock_is_tool, mock_is_windows):
