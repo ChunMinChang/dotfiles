@@ -85,6 +85,18 @@
   Windows box with Developer Mode off silently lost four steps that
   never touch symlinks. `TestMozillaInitSymlinkGate` guards this.
 
+**Skipped steps and `--mach-bootstrap`:**
+
+- Steps whose prerequisite is absent warn, return `None` and queue a
+  deduplicated reminder (`add_reminder()` / `print_warning(remind=)` /
+  `link()` with a missing parent dir); `show_setup_summary()` prints
+  them last. Never create a directory another tool owns (`~/.mozbuild`).
+- `--mach-bootstrap [DIR]` runs `./mach bootstrap` first inside
+  `mozilla_init()`; steps then run in `funcs` order, not argv order.
+  `_refresh_path_after_bootstrap()` re-extends PATH because setup.py
+  only did so at import, before bootstrap existed. Opt-in because it
+  is interactive and slow; bootstrap is never rolled back.
+
 **Mozilla CLI tools (`--mozilla cli-tools`):**
 
 - Split by who owns the install. `mozilla_cli_tools_init()` installs

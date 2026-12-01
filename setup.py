@@ -1336,13 +1336,94 @@ def git_restack_link(tracker=None):
 # ---------------------------------------
 
 
-def mozilla_init(mozilla_arg, tracker=None):
+def _refresh_path_after_bootstrap():
+    """Make what ``./mach bootstrap`` just installed visible to this process.
+
+    setup.py extends PATH once at import, before bootstrap has run, so the
+    Node it unpacks and the ~/.cargo/bin it fills would otherwise stay
+    invisible to every later step. Appended, never prepended, like
+    _augment_path_with_mozbuild_node().
+    """
+    _augment_path_with_mozbuild_node()
+    cargo_bin = _cargo_bin_dir()
+    parts = os.environ.get("PATH", "").split(os.pathsep)
+    if os.path.isdir(cargo_bin) and cargo_bin not in parts:
+        os.environ["PATH"] = os.pathsep.join(parts + [cargo_bin])
+
+
+def mach_bootstrap_init(firefox_dir, tracker=None):
+    """Run ``./mach bootstrap`` in a Firefox checkout (opt-in, --mach-bootstrap).
+
+    Bootstrap is what creates ~/.mozbuild, unpacks Node and installs the
+    agentic CLI tools, so it must run before the steps that need them. It is
+    interactive and slow, which is why it only runs when asked for.
+
+    ``firefox_dir`` is the checkout path, or "" to prompt for it. Returns
+    True on success, False if bootstrap failed, None if skipped (bad path,
+    declined, dry run); skips queue a reminder instead of aborting setup.
+    """
+    print_installing_title("mach bootstrap")
+    rerun = "re-run `python3 setup.py --mozilla --mach-bootstrap <path>`"
+
+    if not firefox_dir:
+        firefox_dir = get_user_input("Enter Firefox checkout path: ")
+    firefox_dir = os.path.expanduser(firefox_dir) if firefox_dir else ""
+    mach = os.path.join(firefox_dir, "mach") if firefox_dir else ""
+    if not firefox_dir or not os.path.isfile(mach):
+        print_warning(
+            "Skipping mach bootstrap: no `mach` found in {!r}.".format(firefox_dir),
+            remind="Clone Firefox, run `./mach bootstrap` in it, then "
+            "{}.".format(rerun),
+        )
+        return None
+
+    cmd = [sys.executable, mach, "bootstrap"]
+    if DRY_RUN:
+        print_dry_run("Would run {} in {}".format(" ".join(cmd), firefox_dir))
+        return None
+
+    print_hint(
+        "`./mach bootstrap` is interactive and can take a long time. Answer\n"
+        'yes to "Will you be using agentic coding tools to work on Firefox?"\n'
+        "so it installs searchfox-cli, socorro-cli, stmo-cli, treeherder-cli\n"
+        "and webspec-index."
+    )
+    if not get_user_confirmation(
+        "Run `mach bootstrap` in {} now? [y/N]: ".format(firefox_dir)
+    ):
+        print("Skipping mach bootstrap")
+        add_reminder(
+            "Run `./mach bootstrap` in {}, then {}.".format(firefox_dir, rerun)
+        )
+        return None
+
+    try:
+        returncode = subprocess.run(cmd, cwd=firefox_dir).returncode
+    except OSError as e:
+        print_fail("Could not run mach bootstrap: {}".format(e))
+        returncode = 1
+    if returncode != 0:
+        print_fail("mach bootstrap exited with status {}".format(returncode))
+        add_reminder(
+            "`mach bootstrap` failed in {}; fix it and {}.".format(firefox_dir, rerun)
+        )
+        return False
+
+    # Steps that follow depend on what bootstrap just provided.
+    _refresh_path_after_bootstrap()
+    return True
+
+
+def mozilla_init(mozilla_arg, tracker=None, mach_bootstrap=None):
     """
     Initialize Mozilla development tools.
 
     Args:
         mozilla_arg: Value from --mozilla argument (None, [], or list of tools)
         tracker: Optional ChangeTracker to record changes
+        mach_bootstrap: None to skip, else a Firefox checkout path ("" to
+            prompt) in which to run ``./mach bootstrap`` before every other
+            step, since they depend on what it creates.
 
     Returns:
         None if skipped, True if all succeeded, False if any failed
@@ -1375,7 +1456,8 @@ def mozilla_init(mozilla_arg, tracker=None):
     # Select which Mozilla tools to install
     if mozilla_arg:
         # User specified tools: filter to valid options only
-        options = [k for k in mozilla_arg if k in funcs]
+        # Run in dependency order whatever order the user typed them in.
+        options = [k for k in funcs if k in mozilla_arg]
         print_verbose("Selected Mozilla tools: {}".format(options))
     else:
         # No tools specified: install all
@@ -1383,6 +1465,10 @@ def mozilla_init(mozilla_arg, tracker=None):
         print_verbose("No tools specified, installing all: {}".format(options))
 
     all_succeeded = True
+    if mach_bootstrap is not None:
+        if mach_bootstrap_init(mach_bootstrap, tracker) is False:
+            all_succeeded = False
+
     for k in options:
         # ensure_symlink_capability() caches, so this prompts at most once
         # per run no matter how many symlink steps are selected.
@@ -1414,8 +1500,8 @@ def firefox_init(tracker=None):
             machrc,
             tracker,
             missing_parent_hint=(
-                "Run `./mach bootstrap` in your Firefox checkout, then "
-                "re-run `python3 setup.py --mozilla firefox`."
+                "Run `python3 setup.py --mozilla --mach-bootstrap <firefox dir>` "
+                "(or `./mach bootstrap` yourself, then re-run `--mozilla firefox`)."
             ),
         ) is False:
             return False
@@ -2656,8 +2742,9 @@ def mach_bootstrap_cli_tools_init(tracker=None):
 
     print_warning(
         "Not installed yet: {}".format(", ".join(missing)),
-        remind="Run `./mach bootstrap` in your Firefox checkout (answer yes to "
-        "the agentic coding tools question) to install: {}.".format(
+        remind="Run `python3 setup.py --mozilla --mach-bootstrap <firefox dir>` "
+        "(or `./mach bootstrap`, answering yes to the agentic coding tools "
+        "question) to install: {}.".format(
             ", ".join(missing)
         ),
     )
@@ -6381,6 +6468,15 @@ Examples:
         help="Install Mozilla toolkit for firefox development (firefox, tools, rust, pernosco)",
     )
     parser.add_argument(
+        "--mach-bootstrap",
+        nargs="?",
+        const="",
+        metavar="FIREFOX_DIR",
+        help="Run `./mach bootstrap` in a Firefox checkout before the "
+        "--mozilla steps that depend on it (implies --mozilla). "
+        "Prompts for the path if not provided.",
+    )
+    parser.add_argument(
         "--dev-tools",
         nargs="*",
         help="Install development tools (shellcheck, ruff, black, markdownlint) and pre-commit hooks",
@@ -6494,6 +6590,10 @@ Examples:
         args.claude_security = True
         args.claude_session_sync = True
 
+    # Bootstrap only makes sense as the head of the mozilla steps.
+    if args.mach_bootstrap is not None and args.mozilla is None:
+        args.mozilla = []
+
     # Create change tracker for rollback capability
     tracker = ChangeTracker()
     print_verbose("ChangeTracker created")
@@ -6502,7 +6602,7 @@ Examples:
         "dotfiles": dotfiles_link(tracker),
         "bash": bash_link(tracker),
         "git": git_init(tracker),
-        "mozilla": mozilla_init(args.mozilla, tracker),
+        "mozilla": mozilla_init(args.mozilla, tracker, args.mach_bootstrap),
         "dev-tools": dev_tools_init(args.dev_tools, tracker),
         "claude-security": (
             claude_security_init(tracker, DRY_RUN) if args.claude_security else None

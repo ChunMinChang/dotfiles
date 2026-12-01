@@ -587,8 +587,10 @@ class TestMainFunction(unittest.TestCase):
         setup.main(["setup.py", "--mozilla", "firefox"])
 
         # Should have called mozilla_init with argument and tracker
-        # Check that first argument is ['firefox'] and second is a ChangeTracker
-        self.assertEqual(len(mock_mozilla.call_args[0]), 2)
+        # Check that first argument is ['firefox'], second is a ChangeTracker,
+        # and third (mach_bootstrap) is None when --mach-bootstrap is absent
+        self.assertEqual(len(mock_mozilla.call_args[0]), 3)
+        self.assertIsNone(mock_mozilla.call_args[0][2])
         self.assertEqual(mock_mozilla.call_args[0][0], ["firefox"])
         self.assertIsInstance(mock_mozilla.call_args[0][1], setup.ChangeTracker)
 
@@ -1831,6 +1833,77 @@ class TestReminders(unittest.TestCase):
             self.assertEqual(setup.POST_SETUP_REMINDERS, before + ["do X"])
         finally:
             setup.POST_SETUP_REMINDERS[:] = before
+
+
+class TestMachBootstrap(unittest.TestCase):
+    def setUp(self):
+        self._saved = list(setup.POST_SETUP_REMINDERS)
+        setup.POST_SETUP_REMINDERS[:] = []
+        self.addCleanup(lambda: setup.POST_SETUP_REMINDERS.__setitem__(
+            slice(None), self._saved))
+
+    def _checkout(self, d):
+        open(os.path.join(d, "mach"), "w").close()
+        return d
+
+    def test_missing_checkout_skips_with_reminder(self):
+        with tempfile.TemporaryDirectory() as d, patch("builtins.print"):
+            self.assertIsNone(setup.mach_bootstrap_init(d))
+        self.assertEqual(len(setup.POST_SETUP_REMINDERS), 1)
+
+    def test_declined_skips_with_reminder(self):
+        with tempfile.TemporaryDirectory() as d, patch(
+            "builtins.print"
+        ), patch.object(setup, "get_user_confirmation", return_value=False), patch(
+            "subprocess.run"
+        ) as run:
+            self.assertIsNone(setup.mach_bootstrap_init(self._checkout(d)))
+            run.assert_not_called()
+        self.assertEqual(len(setup.POST_SETUP_REMINDERS), 1)
+
+    def test_runs_bootstrap_and_refreshes_path(self):
+        with tempfile.TemporaryDirectory() as d, patch("builtins.print"), patch.object(
+            setup, "get_user_confirmation", return_value=True
+        ), patch.object(setup, "_refresh_path_after_bootstrap") as refresh, patch(
+            "subprocess.run", return_value=unittest.mock.Mock(returncode=0)
+        ) as run:
+            self.assertTrue(setup.mach_bootstrap_init(self._checkout(d)))
+        self.assertEqual(run.call_args[0][0][1:], [os.path.join(d, "mach"), "bootstrap"])
+        self.assertEqual(run.call_args[1]["cwd"], d)
+        refresh.assert_called_once()
+        self.assertEqual(setup.POST_SETUP_REMINDERS, [])
+
+    def test_failure_returns_false_with_reminder(self):
+        with tempfile.TemporaryDirectory() as d, patch("builtins.print"), patch.object(
+            setup, "get_user_confirmation", return_value=True
+        ), patch("subprocess.run", return_value=unittest.mock.Mock(returncode=2)):
+            self.assertIs(setup.mach_bootstrap_init(self._checkout(d)), False)
+        self.assertEqual(len(setup.POST_SETUP_REMINDERS), 1)
+
+    def test_dry_run_does_not_execute(self):
+        with tempfile.TemporaryDirectory() as d, patch("builtins.print"), patch.object(
+            setup, "DRY_RUN", True
+        ), patch("subprocess.run") as run:
+            self.assertIsNone(setup.mach_bootstrap_init(self._checkout(d)))
+            run.assert_not_called()
+
+    @patch("setup.pernosco_init", return_value=None)
+    @patch("setup.mozilla_cli_tools_init", return_value=True)
+    @patch("setup.rust_init", return_value=True)
+    @patch("setup.tools_init", return_value=True)
+    @patch("setup.firefox_init", return_value=True)
+    @patch("setup.ensure_symlink_capability", return_value=True)
+    def test_bootstrap_runs_first_even_if_it_fails(self, _gate, ff, tools, rust, cli, pern):
+        order = []
+        ff.side_effect = lambda t: order.append("firefox") or True
+        with patch.object(
+            setup, "mach_bootstrap_init",
+            side_effect=lambda d, t: order.append("bootstrap") or False,
+        ), patch("builtins.print"):
+            result = setup.mozilla_init(["cli-tools", "firefox"], None, "/x")
+        self.assertEqual(order, ["bootstrap", "firefox"])
+        self.assertIs(result, False)
+        cli.assert_called_once()  # later steps still run
 
 
 class TestMozillaInitSymlinkGate(unittest.TestCase):

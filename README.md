@@ -9,6 +9,7 @@ workflows and Mozilla Firefox development tools.
 ```bash
 python setup.py                        # Basic setup
 python setup.py --mozilla              # Add Mozilla dev tools
+python setup.py --all --mach-bootstrap ~/firefox  # Everything, in one go
 python setup.py --claude-security      # Add Claude Code security hooks
 python setup.py --claude-session-sync  # Add session transcript sync
 python setup.py --all                  # Install everything
@@ -47,6 +48,13 @@ machine.
 Rust/Cargo environment, plus the CLI tools Firefox skills rely on
 (`bmo-to-md`, `profiler-cli`).
 
+> **One-shot on a new machine:** `python setup.py --all --mach-bootstrap
+> /path/to/firefox` runs `./mach bootstrap` (after a confirmation) *before*
+> the steps that need `~/.mozbuild`, Node and the CLI tools, then picks
+> them up in the same run. It is opt-in because bootstrap is interactive
+> and slow. Without it, skipped steps are collected under "Next steps" at
+> the end of the run.
+>
 > **Run `./mach bootstrap` in your Firefox checkout too.** It installs
 > `searchfox-cli`, `socorro-cli`, `stmo-cli`, `treeherder-cli` and
 > `webspec-index` into `~/.cargo/bin` as prebuilt binaries when you
