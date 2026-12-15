@@ -9,7 +9,7 @@ workflows and Mozilla Firefox development tools.
 ```bash
 python setup.py                        # Basic setup
 python setup.py --mozilla              # Add Mozilla dev tools
-python setup.py --all --mach-bootstrap ~/firefox  # Everything, in one go
+python setup.py --all --mach-bootstrap /path/to/firefox  # Everything, in one go
 python setup.py --claude-security      # Add Claude Code security hooks
 python setup.py --codex-security       # Same hook for Codex
 python setup.py --claude-session-sync  # Add session transcript sync
