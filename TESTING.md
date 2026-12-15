@@ -141,20 +141,21 @@ Tests failed: 10
 
 ---
 
-### 4. Claude Security Tests (`test_claude_security.py`)
+### 4. Security Hook Tests (`test_security_hooks.py`)
 
-**Purpose**: Validates Claude Code security hooks functionality.
+**Purpose**: Validates the security hook script that Claude Code and
+Codex both run (`--codex` for the latter), and its setup.py flags.
 
 **When to run**:
-- After modifying `claude/security-read-blocker.py`
-- After modifying Claude security functions in `setup.py`
+- After modifying `agent-hooks/security-read-blocker.py`
+- After modifying the Claude or Codex security functions in `setup.py`
 - Before committing changes to security hooks
 - When testing on a new platform
 - After adding new protected file patterns
 
 **How to run**:
 ```bash
-python3 test_claude_security.py
+python3 test_security_hooks.py
 ```
 
 **Expected results**:
@@ -175,10 +176,10 @@ Tests failed: 1
 - Cross-platform compatibility
 - Documentation completeness
 
-**Test coverage**: 23 tests covering:
+**Test coverage**: 26 tests covering:
 - 8 hook script behavior tests
-- 2 logging functionality tests
-- 6 setup.py integration tests
+- 4 logging functionality tests (including Codex `--codex` mode)
+- 7 setup.py integration tests
 - 3 hook installation tests
 - 1 uninstallation test (manual verification)
 - 1 cross-platform compatibility test
@@ -210,7 +211,7 @@ python3 test_setup.py && \
 echo -e "\n=== Running Shell Utilities Tests ===" && \
 bash test_shell_utils.sh && \
 echo -e "\n=== Running Claude Security Tests ===" && \
-python3 test_claude_security.py && \
+python3 test_security_hooks.py && \
 echo -e "\n=== Running Prompt Colors Tests ===" && \
 bash test_prompt_colors.sh
 ```
@@ -234,7 +235,7 @@ Example GitHub Actions workflow:
     # Or run individually:
     # python3 test_setup.py
     # bash test_shell_utils.sh
-    # python3 test_claude_security.py
+    # python3 test_security_hooks.py
     # bash test_prompt_colors.sh
 ```
 
@@ -317,10 +318,10 @@ test_new_feature() {
 ---
 
 **Last Updated**: 2026-01-09
-**Test Coverage**: 90 total tests across 4 suites
+**Test Coverage**: 93 total tests across 4 suites
 - test_setup.py: 26 tests (setup infrastructure + Claude security integration)
 - test_shell_utils.sh: 19 tests (shell utilities)
-- test_claude_security.py: 23 tests (security hooks behavior)
+- test_security_hooks.py: 26 tests (security hooks behavior, Claude and Codex)
 - test_prompt_colors.sh: 22 tests (prompt colors)
 
 **Test Runner**: `test_all.sh` runs all suites with summary

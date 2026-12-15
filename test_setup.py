@@ -11,6 +11,7 @@ Tests cover:
 - Verification functions
 """
 
+import json
 import unittest
 import tempfile
 import os
@@ -646,6 +647,171 @@ class TestClaudeSecurityIntegration(unittest.TestCase):
 
         self.assertIn("Claude Code Security Hooks", result.stdout)
         self.assertEqual(result.returncode, 0)
+
+
+class TestCodexSecurity(unittest.TestCase):
+    """The Codex security hook in $CODEX_HOME/hooks.json."""
+
+    HOOK = setup.SECURITY_HOOK_SCRIPT
+    OTHER = {
+        "matcher": "apply_patch",
+        "hooks": [{"type": "command", "command": "x"}],
+    }
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.hooks_file = os.path.join(self.home, "hooks.json")
+        self._reminders = list(setup.POST_SETUP_REMINDERS)
+        self._patches = [
+            patch.dict(os.environ, {"CODEX_HOME": self.home}),
+            patch("builtins.print"),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self._patches):
+            p.stop()
+        setup.POST_SETUP_REMINDERS[:] = self._reminders
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def _write(self, path, content):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    def _hooks(self):
+        with open(self.hooks_file, encoding="utf-8") as f:
+            return json.load(f)
+
+    def _ours(self):
+        return setup._codex_security_hook_entry(self.HOOK)
+
+    def _trust(self, group_index, trusted_hash):
+        key = f"{os.path.abspath(self.hooks_file)}:pre_tool_use:{group_index}:0"
+        self._write(
+            os.path.join(self.home, "config.toml"),
+            f'[hooks.state."{key}"]\ntrusted_hash = "{trusted_hash}"\n',
+        )
+
+    def test_trust_hash_matches_codex(self):
+        # Both values were read back from codex-cli 0.174.0: the first is the
+        # trusted_hash /hooks stored for the Firefox overlay's hook, the
+        # second the currentHash `hooks/list` reported for our hook, when
+        # the script still lived in claude/. Only the hashed input matters.
+        overlay = {
+            "matcher": "^apply_patch$",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": 'bash "$(git rev-parse --show-toplevel)'
+                    '/.codex/hooks/post-apply-fixups.sh"',
+                    "timeout": 180,
+                    "statusMessage": "Running Firefox lint and format checks",
+                }
+            ],
+        }
+        self.assertEqual(
+            setup.codex_hook_trust_hash("post_tool_use", overlay),
+            "sha256:c2c5cda5c79b881fa77649f55da53b519f7cd309a78ab4f0eaecf656da28047d",
+        )
+        with patch.object(setup, "is_windows", return_value=False):
+            ours = setup._codex_security_hook_entry(
+                "/home/cm/dotfiles/claude/security-read-blocker.py"
+            )
+        self.assertEqual(
+            setup.codex_hook_trust_hash("pre_tool_use", ours),
+            "sha256:c9c0ec7df9bdaaa47432cefe5446ff2b93c541caba64184f11fdcea268d28046",
+        )
+
+    def test_command_per_platform(self):
+        hook = "/a b/security-read-blocker.py"
+        with patch.object(setup, "is_windows", return_value=False):
+            unix = setup._codex_security_hook_entry(hook)["hooks"][0]["command"]
+        with patch.object(setup, "is_windows", return_value=True):
+            win = setup._codex_security_hook_entry(hook)["hooks"][0]["command"]
+        self.assertEqual(unix, "'/a b/security-read-blocker.py' --codex")
+        self.assertEqual(win, 'python "/a b/security-read-blocker.py" --codex')
+
+    def test_skips_when_codex_not_set_up(self):
+        missing = os.path.join(self.home, "absent")
+        with patch.dict(os.environ, {"CODEX_HOME": missing}):
+            self.assertIsNone(setup.codex_security_init(setup.ChangeTracker()))
+        self.assertFalse(os.path.exists(missing))
+
+    def test_merges_in_place_and_is_idempotent(self):
+        other = self.OTHER
+        stale = {
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": "/old/security-read-blocker.py"}],
+        }
+        post = {"PostToolUse": [other]}
+        self._write(
+            self.hooks_file,
+            json.dumps({"hooks": {"PreToolUse": [other, stale, other], **post}}),
+        )
+
+        for _ in range(2):
+            self.assertTrue(setup.codex_security_init(setup.ChangeTracker()))
+            hooks = self._hooks()["hooks"]
+            # Approval is keyed by position, so ours keeps index 1.
+            self.assertEqual(hooks["PreToolUse"], [other, self._ours(), other])
+            self.assertEqual(hooks["PostToolUse"], [other])
+        self.assertTrue(os.path.isfile(self.hooks_file + ".backup-codex-security"))
+
+    def test_creates_hooks_file(self):
+        self.assertTrue(setup.codex_security_init(setup.ChangeTracker()))
+        self.assertEqual(self._hooks(), {"hooks": {"PreToolUse": [self._ours()]}})
+
+    def test_unreadable_hooks_file_is_left_alone(self):
+        self._write(self.hooks_file, "{not json")
+        self.assertFalse(setup.codex_security_init(setup.ChangeTracker()))
+        with open(self.hooks_file, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{not json")
+
+    @unittest.skipIf(sys.version_info < (3, 11), "needs tomllib")
+    def test_reminds_until_approved(self):
+        setup.codex_security_init(setup.ChangeTracker())
+        self.assertEqual(len(setup.POST_SETUP_REMINDERS), len(self._reminders) + 1)
+        self.assertIn("/hooks", setup.POST_SETUP_REMINDERS[-1])
+
+        setup.POST_SETUP_REMINDERS[:] = self._reminders
+        self._trust(0, setup.codex_hook_trust_hash("pre_tool_use", self._ours()))
+        setup.codex_security_init(setup.ChangeTracker())
+        self.assertEqual(setup.POST_SETUP_REMINDERS, self._reminders)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "needs tomllib")
+    def test_changed_hook_is_not_trusted(self):
+        self._trust(0, "sha256:approved-an-older-command")
+        setup.codex_security_init(setup.ChangeTracker())
+        self.assertFalse(
+            setup.codex_security_hook_trusted(self.hooks_file, 0, self._ours())
+        )
+
+    def test_remove_keeps_other_hooks(self):
+        other = self.OTHER
+        self._write(
+            self.hooks_file,
+            json.dumps({"hooks": {"PreToolUse": [self._ours(), other]}}),
+        )
+        self.assertTrue(setup.codex_security_remove())
+        self.assertEqual(self._hooks(), {"hooks": {"PreToolUse": [other]}})
+
+    def test_remove_last_hook_deletes_file(self):
+        setup.codex_security_init(setup.ChangeTracker())
+        self.assertTrue(setup.codex_security_remove())
+        self.assertFalse(os.path.exists(self.hooks_file))
+
+    def test_all_flag_includes_codex_security(self):
+        result = subprocess.run(
+            [sys.executable, "setup.py", "--all", "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=dict(os.environ, CODEX_HOME=self.home),
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("Codex Security Hooks", result.stdout)
+        self.assertIn(f"Would add to {self.hooks_file}:", result.stdout)
 
 
 @requires_symlinks

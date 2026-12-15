@@ -24,6 +24,8 @@
 - `git/utils.sh` - Git workflow functions
 - `git/restack.py` - `git restack` (linked as `~/.local/bin/git-restack`)
 - `claude/session_sync.py` - Session transcript export CLI
+- `agent-hooks/security-read-blocker.py` - PreToolUse credential-read
+  blocker, shared by Claude Code and Codex (`--codex`)
 - `claude/CLAUDE.md.template` - Template appended to `~/.claude/CLAUDE.md`
 - `mozilla/firefox/alias.sh` - Mach shortcuts
 - `mozilla/firefox/tools.sh` - pernosco-submit setup
@@ -272,6 +274,49 @@ skips it without failing `git_init()`.
 - Every precondition (dirty tree, operation in progress, push target)
   is checked before the base moves.
 
+## Security hooks (`agent-hooks/security-read-blocker.py`)
+
+One script, two installers: `claude_security_init()` (`~/.claude.json`)
+and `codex_security_init()` (`$CODEX_HOME/hooks.json`). Both point the
+hook command at the in-repo script, and `--all` runs both.
+
+- **Moving or renaming the script disables installed hooks without a
+  sound.** Both configs hold its absolute path; a missing script is a
+  non-2 exit, which both agents treat as "allow". Every machine must
+  re-run `--claude-security --codex-security`, and Codex then needs a
+  fresh `/hooks` approval because the command changed. It moved from
+  `claude/` to `agent-hooks/` once, deliberately. Keep the basename:
+  `_is_security_hook_entry()` finds old entries by it, which is what
+  lets a re-run replace an old-path entry instead of adding a second.
+
+- **The payloads already match.** Codex sends every shell command
+  (`exec_command`, unified exec) to PreToolUse as `tool_name: "Bash"`
+  with `tool_input.command` as a string, and blocks on exit 2 with
+  stderr, like Claude Code. `--codex` only moves the log to
+  `$CODEX_HOME` and names Codex in the message. Codex has no
+  Read/Grep/Glob tools, so its matcher is just `Bash`; a matcher made
+  only of `[A-Za-z0-9_|]` is an exact match, not a regex.
+- **Codex runs nothing until the user approves it in `/hooks`.** It
+  records `trusted_hash` under
+  `[hooks.state."<abs hooks.json>:pre_tool_use:<group>:<handler>"]` in
+  `$CODEX_HOME/config.toml`, and treats a hook whose hash changed as
+  modified, so it is skipped again. `codex_hook_trust_hash()` reproduces
+  Codex's `hook_hash()` (codex-rs `hooks/src/engine/discovery.rs`) so
+  setup can report whether approval is on record. Never write that
+  state ourselves: it is Codex's review gate. If Codex changes the
+  scheme, setup only over-reminds; a stale formula cannot produce a
+  matching hash. The expected values in `TestCodexSecurity` came from
+  codex-cli 0.174.0. To re-check against a newer Codex, ask
+  `codex app-server` for `hooks/list` with a scratch `CODEX_HOME`: each
+  hook reports `currentHash` and `trustStatus`.
+- The state key includes the group's **position**, so re-installing
+  replaces our entry where it stands. Removing it and appending again
+  would cost a re-approval whenever another group follows ours.
+- `$CODEX_HOME` belongs to Codex. If it is missing, the step is
+  skipped (`None`), never created.
+- Both hooks fail open (Codex's default `onFailure` is continue), the
+  same as Claude Code's non-2 exits.
+
 ## Session Sync (`claude/session_sync.py`)
 
 **Architecture:** Single-file stdlib-only CLI with two-pass
@@ -314,7 +359,7 @@ See [README.md](README.md#testing) for how to run tests.
 
 **Test suites:**
 
-- `test_setup.py` - 155 tests (symlinks, file ops, main flow,
+- `test_setup.py` - 186 tests (symlinks, file ops, main flow,
   Windows elevation/Dev Mode probes, Windows Dev Mode commit
   gate, claude-overlay branch-exists handling, stuck-state
   auto-switch, Windows post-checkout hook for re-materializing
@@ -322,7 +367,7 @@ See [README.md](README.md#testing) for how to run tests.
 - `test_shell_utils.sh` - 27 tests (functions, git utils,
   Test Suite 6's guards against bash-isms that break zsh, and
   Test Suite 8's guards on the bootstrap-Node PATH entry)
-- `test_claude_security.py` - 23 tests (security hooks)
+- `test_security_hooks.py` - 26 tests (security hooks, incl. `--codex`)
 - `test_prompt_colors.sh` - 22 tests (prompt colors; the 12 zsh
   assertions report as skipped, not failed, when zsh is absent)
 - `claude/test_session_sync.py` - 56 tests (parsing, rendering, manifest, discovery, env var)

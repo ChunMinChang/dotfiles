@@ -45,15 +45,15 @@ else
 fi
 echo ""
 
-# Test 3: Claude Security Tests
+# Test 3: Security Hook Tests
 echo "========================================================"
-echo "Test Suite 3/4: Claude Security Tests (test_claude_security.py)"
+echo "Test Suite 3/4: Security Hook Tests, Claude Code + Codex (test_security_hooks.py)"
 echo "========================================================"
-if python3 test_claude_security.py; then
-    echo "✓ Claude security tests passed"
+if python3 test_security_hooks.py; then
+    echo "✓ Security hook tests passed"
     PASSED_SUITES=$((PASSED_SUITES + 1))
 else
-    echo "✗ Claude security tests failed"
+    echo "✗ Security hook tests failed"
     FAILED_SUITES=$((FAILED_SUITES + 1))
 fi
 echo ""

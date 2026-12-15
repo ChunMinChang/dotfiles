@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Test Suite for Claude Code Security Hooks
+Test Suite for the Security Hooks (Claude Code and Codex)
 
-Tests the security hook system that prevents Claude from reading sensitive files.
+Tests agent-hooks/security-read-blocker.py, the one hook script both agents run
+to keep them from reading sensitive files, and its setup.py flags. The
+installers' own unit tests are in test_setup.py.
 
-Run with: python test_claude_security.py
+Run with: python test_security_hooks.py
 """
 
 import atexit
@@ -74,7 +76,7 @@ def print_section(title):
 # directly from the repo (no deployed copy), so this is also where the
 # "installed" command in ~/.claude.json points.
 HOOK_SCRIPT_SOURCE = (
-    Path(__file__).resolve().parent / "claude" / "security-read-blocker.py"
+    Path(__file__).resolve().parent / "agent-hooks" / "security-read-blocker.py"
 )
 
 
@@ -537,6 +539,90 @@ def test_logging_prints_to_stderr():
         print_fail(f"Stderr test failed: {e}")
 
 
+def codex_pre_tool_use(command):
+    """A PreToolUse payload as Codex sends it for a shell command: every
+    field its pre-tool-use.command.input schema requires."""
+    return {
+        "session_id": "codex-session",
+        "transcript_path": None,
+        "cwd": str(Path.cwd()),
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5",
+        "permission_mode": "default",
+        "turn_id": "turn-1",
+        "tool_name": "Bash",
+        "tool_use_id": "call-1",
+        "tool_input": {"command": command},
+    }
+
+
+def test_codex_mode_logs_under_codex_home():
+    """With --codex, blocks Codex's payload and logs under $CODEX_HOME."""
+    global TESTS_RUN
+    TESTS_RUN += 1
+
+    hook_script = get_hook_script()
+    if hook_script is None:
+        print_skip("Hook script not found (neither installed nor in-repo)")
+        return
+
+    with tempfile.TemporaryDirectory() as codex_home:
+        env = hook_env({"CODEX_HOME": codex_home})
+        del env["DOTFILES_CLAUDE_SECURITY_LOG_DIR"]
+        try:
+            result = subprocess.run(
+                [sys.executable, str(hook_script), "--codex"],
+                input=json.dumps(codex_pre_tool_use("cat ~/.ssh/id_ed25519")),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+            )
+            log_file = Path(codex_home) / "security-blocks.log"
+            if (
+                result.returncode == 2
+                and "Codex" in result.stderr
+                and log_file.exists()
+                and "codex-session" in log_file.read_text()
+            ):
+                print_pass("--codex blocks Codex's payload and logs to $CODEX_HOME")
+            else:
+                print_fail(
+                    f"--codex should block (exit 2) and log to {log_file}, "
+                    f"got exit {result.returncode}"
+                )
+        except Exception as e:
+            print_fail(f"Codex mode test failed: {e}")
+
+
+def test_codex_mode_allows_ordinary_commands():
+    """With --codex, an ordinary shell command passes."""
+    global TESTS_RUN
+    TESTS_RUN += 1
+
+    hook_script = get_hook_script()
+    if hook_script is None:
+        print_skip("Hook script not found (neither installed nor in-repo)")
+        return
+
+    try:
+        result = subprocess.run(
+            [sys.executable, str(hook_script), "--codex"],
+            input=json.dumps(codex_pre_tool_use("git status")),
+            capture_output=True,
+            text=True,
+            env=hook_env(),
+        )
+        if result.returncode == 0:
+            print_pass("--codex allows an ordinary command")
+        else:
+            print_fail(
+                f"--codex should allow `git status`, got exit {result.returncode}"
+            )
+    except Exception as e:
+        print_fail(f"Codex allow test failed: {e}")
+
+
 # =============================================================================
 # Test Suite 3: setup.py Integration
 # =============================================================================
@@ -608,6 +694,35 @@ def test_setup_all_includes_claude_security():
             print_fail("--all should include Claude security installation")
     except Exception as e:
         print_fail(f"--all flag test failed: {e}")
+
+
+def test_setup_codex_security_flag():
+    """Test that setup.py accepts --codex-security and --remove-codex-security."""
+    global TESTS_RUN
+    TESTS_RUN += 1
+
+    try:
+        with tempfile.TemporaryDirectory() as codex_home:
+            env = dict(os.environ, CODEX_HOME=codex_home)
+            results = [
+                subprocess.run(
+                    [sys.executable, "setup.py", flag, "--dry-run"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=env,
+                )
+                for flag in ("--codex-security", "--remove-codex-security")
+            ]
+        if all(r.returncode == 0 for r in results) and "Codex" in results[0].stdout:
+            print_pass("setup.py accepts --codex-security and --remove-codex-security")
+        else:
+            print_fail(
+                "setup.py should accept the Codex flags: "
+                + " ".join(r.stderr for r in results)
+            )
+    except Exception as e:
+        print_fail(f"Codex flag test failed: {e}")
 
 
 def test_setup_remove_claude_security():
@@ -816,18 +931,18 @@ def test_hook_script_runs_on_current_platform():
 # =============================================================================
 
 
-def test_claude_security_documentation_exists():
-    """Test that CLAUDE_SECURITY.md documentation exists."""
+def test_security_hooks_documentation_exists():
+    """Test that SECURITY_HOOKS.md documentation exists."""
     print_section("Test Suite 7: Documentation")
     global TESTS_RUN
     TESTS_RUN += 1
 
-    doc_file = Path("CLAUDE_SECURITY.md")
+    doc_file = Path("SECURITY_HOOKS.md")
 
     if doc_file.exists():
-        print_pass("CLAUDE_SECURITY.md documentation exists")
+        print_pass("SECURITY_HOOKS.md documentation exists")
     else:
-        print_fail("CLAUDE_SECURITY.md not found (not yet created)")
+        print_fail("SECURITY_HOOKS.md not found (not yet created)")
 
 
 def test_readme_mentions_claude_security():
@@ -855,7 +970,7 @@ def test_readme_mentions_claude_security():
 def main():
     """Run all tests and display summary."""
     print(f"\n{Colors.BLUE}{'='*60}{Colors.END}")
-    print(f"{Colors.BLUE}Claude Code Security Hooks - Test Suite{Colors.END}")
+    print(f"{Colors.BLUE}Security Hooks (Claude Code + Codex) - Test Suite{Colors.END}")
     print(f"{Colors.BLUE}{'='*60}{Colors.END}")
 
     # Test Suite 1: Hook Script Behavior
@@ -871,11 +986,14 @@ def main():
     # Test Suite 2: Logging
     test_logging_creates_log_file()
     test_logging_prints_to_stderr()
+    test_codex_mode_logs_under_codex_home()
+    test_codex_mode_allows_ordinary_commands()
 
     # Test Suite 3: setup.py Integration
     test_setup_claude_security_flag()
     test_setup_dry_run_claude_security()
     test_setup_all_includes_claude_security()
+    test_setup_codex_security_flag()
     test_setup_remove_claude_security()
     test_setup_show_claude_hooks()
     test_setup_show_security_log()
@@ -892,7 +1010,7 @@ def main():
     test_hook_script_runs_on_current_platform()
 
     # Test Suite 7: Documentation
-    test_claude_security_documentation_exists()
+    test_security_hooks_documentation_exists()
     test_readme_mentions_claude_security()
 
     # Summary

@@ -11,6 +11,7 @@ python setup.py                        # Basic setup
 python setup.py --mozilla              # Add Mozilla dev tools
 python setup.py --all --mach-bootstrap ~/firefox  # Everything, in one go
 python setup.py --claude-security      # Add Claude Code security hooks
+python setup.py --codex-security       # Same hook for Codex
 python setup.py --claude-session-sync  # Add session transcript sync
 python setup.py --all                  # Install everything
 python setup.py --dry-run              # Preview changes first
@@ -165,9 +166,9 @@ mm / mg / mw / mt              # Test: mochi, gtest, wpt, try
 UpdateCrate <crate>            # Update Rust crate
 ```
 
-## Claude Code (Optional)
+## Security Hooks Claude Code (Optional)
 
-### Security Hooks
+### Claude Code
 
 System-wide hooks that protect sensitive files
 (SSH keys, cloud credentials, API tokens, password managers)
@@ -180,7 +181,20 @@ python setup.py --show-claude-security-log  # View log
 python setup.py --remove-claude-security    # Uninstall
 ```
 
-See [CLAUDE_SECURITY.md](CLAUDE_SECURITY.md) for details.
+### Codex
+
+The same hook guards Codex's shell commands (Codex has no separate
+read tool). It goes in `$CODEX_HOME/hooks.json`, and Codex runs it only
+after you approve it once with `/hooks` inside `codex`; setup.py tells you
+whether that approval is on record.
+
+```bash
+python setup.py --codex-security            # Install
+python setup.py --show-codex-security-log   # View log
+python setup.py --remove-codex-security     # Uninstall
+```
+
+`--all` installs both. See [SECURITY_HOOKS.md](SECURITY_HOOKS.md) for details.
 
 ### Session Sync
 
@@ -327,9 +341,9 @@ take effect.
 ```bash
 bash test_all.sh                           # All suites (90+ tests)
 
-python3 test_setup.py                      # Setup + Claude security
+python3 test_setup.py                      # Setup, incl. security hook installers
 bash test_shell_utils.sh                   # Shell utilities
-python3 test_claude_security.py            # Security hooks
+python3 test_security_hooks.py             # Security hooks (Claude Code + Codex)
 bash test_prompt_colors.sh                 # Prompt colors
 python3 claude/test_session_sync.py        # Session sync (66 tests)
 python3 git/test_restack.py                # git restack (61 tests)

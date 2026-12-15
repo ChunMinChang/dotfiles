@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """
-Claude Code Security Hook - Read Access Blocker
-Prevents Claude from reading sensitive files across all projects.
+Security Hook - Read Access Blocker for Claude Code and Codex
+Prevents the agent from reading sensitive files across all projects.
 
-Version: 1.0.0
+Both agents run it as a PreToolUse hook and send the same payload shape
+for shell commands (tool_name "Bash", tool_input.command), and both block
+on exit code 2 with the reason on stderr. Pass --codex when Codex runs it,
+so blocks are logged under $CODEX_HOME rather than ~/.claude.
+
+Version: 1.1.0
 Part of: dotfiles (github.com/chunminchang/dotfiles)
 """
 
@@ -26,8 +31,15 @@ if platform.system() == "Windows":
             pass
 
 # Configuration
+CODEX = "--codex" in sys.argv[1:]
+AGENT = "Codex" if CODEX else "Claude Code"
+if CODEX:
+    DEFAULT_LOG_DIR = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
+else:
+    DEFAULT_LOG_DIR = Path.home() / ".claude"
+# The overrides below apply to both agents.
 LOG_DIR_ENV = "DOTFILES_CLAUDE_SECURITY_LOG_DIR"
-LOG_DIR = Path(os.getenv(LOG_DIR_ENV, str(Path.home() / ".claude")))
+LOG_DIR = Path(os.getenv(LOG_DIR_ENV) or DEFAULT_LOG_DIR)
 LOG_FILE = LOG_DIR / "security-blocks.log"
 DISABLE_ENV = "DOTFILES_CLAUDE_SECURITY_DISABLED"
 WHITELIST_ENV = "DOTFILES_CLAUDE_SECURITY_WHITELIST"
@@ -171,7 +183,7 @@ def is_whitelisted(file_path):
 
 def log_block(hook_input, file_path, reason):
     """Log blocked access."""
-    LOG_FILE.parent.mkdir(exist_ok=True)
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
     entry = {
         "timestamp": datetime.now().isoformat(),
@@ -189,7 +201,7 @@ def log_block(hook_input, file_path, reason):
         pass
 
     sys.stderr.write(f"\n{'='*60}\n")
-    sys.stderr.write(f"🔒 SECURITY HOOK: Blocked access to sensitive file\n")
+    sys.stderr.write(f"🔒 SECURITY HOOK: Blocked {AGENT} access to sensitive file\n")
     sys.stderr.write(f"{'='*60}\n")
     sys.stderr.write(f"Time:     {entry['timestamp']}\n")
     sys.stderr.write(f"Tool:     {entry['tool_name']}\n")

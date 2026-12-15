@@ -1,10 +1,12 @@
 import argparse
 import fileinput
 import glob
+import hashlib
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -3849,6 +3851,17 @@ def show_setup_summary(results):
 # Claude Code Security Hooks
 # ============================================================================
 
+# One script serves both Claude Code and Codex (``--codex`` on the latter).
+SECURITY_HOOK_SCRIPT = os.path.join(BASE_DIR, "agent-hooks", "security-read-blocker.py")
+
+
+def _is_security_hook_entry(entry):
+    """True if a PreToolUse matcher group runs our security-read-blocker.py."""
+    return any(
+        "security-read-blocker.py" in str(h.get("command", ""))
+        for h in entry.get("hooks", [])
+    )
+
 
 def claude_security_init(tracker, dry_run=False):
     """
@@ -3856,13 +3869,13 @@ def claude_security_init(tracker, dry_run=False):
     Merges hooks into ~/.claude.json without overwriting existing hooks.
 
     The hook command points directly at the in-repo script
-    ``<repo>/claude/security-read-blocker.py``. No deployed copy or
+    ``<repo>/agent-hooks/security-read-blocker.py``. No deployed copy or
     extra ``$HOME`` directory is created. Block events are appended
     to ``~/.claude/security-blocks.log``.
     """
     print_title("Claude Code Security Hooks")
 
-    hook_path = os.path.join(BASE_DIR, "claude", "security-read-blocker.py")
+    hook_path = SECURITY_HOOK_SCRIPT
     claude_config = os.path.join(get_home_dir(), ".claude.json")
     legacy_dir = os.path.join(get_home_dir(), ".dotfiles-claude-hooks")
     log_file = os.path.join(get_home_dir(), ".claude", "security-blocks.log")
@@ -3925,14 +3938,8 @@ def claude_security_init(tracker, dry_run=False):
     if "PreToolUse" not in config["hooks"]:
         config["hooks"]["PreToolUse"] = []
 
-    def _entry_is_ours(entry):
-        return any(
-            "security-read-blocker.py" in str(h.get("command", ""))
-            for h in entry.get("hooks", [])
-        )
-
     config["hooks"]["PreToolUse"] = [
-        e for e in config["hooks"]["PreToolUse"] if not _entry_is_ours(e)
+        e for e in config["hooks"]["PreToolUse"] if not _is_security_hook_entry(e)
     ]
     config["hooks"]["PreToolUse"].append(
         {
@@ -4012,10 +4019,7 @@ def claude_security_remove(dry_run=False):
     config["hooks"]["PreToolUse"] = [
         hook_entry
         for hook_entry in config["hooks"]["PreToolUse"]
-        if not any(
-            "security-read-blocker.py" in str(h.get("command", ""))
-            for h in hook_entry.get("hooks", [])
-        )
+        if not _is_security_hook_entry(hook_entry)
     ]
 
     removed_count = original_count - len(config["hooks"]["PreToolUse"])
@@ -4089,6 +4093,239 @@ def show_claude_hooks():
                 print(f"        Source:  {source}")
 
     print("\n" + "=" * 60)
+    return True
+
+
+# ============================================================================
+# Codex Security Hooks
+# ============================================================================
+
+# Codex has no Read/Grep/Glob tools: file access goes through shell
+# commands, which all reach PreToolUse hooks as tool_name "Bash" with
+# tool_input.command (codex-rs core/src/tools/handlers/unified_exec/).
+# A matcher of only [A-Za-z0-9_|] is an exact, not regex, match.
+CODEX_SECURITY_MATCHER = "Bash"
+CODEX_SECURITY_TIMEOUT = 5
+CODEX_SECURITY_LOG = "security-blocks.log"
+
+
+def _codex_security_hook_entry(hook_path):
+    """The PreToolUse matcher group we put in ``$CODEX_HOME/hooks.json``.
+
+    Codex hands a hook command to a login shell on Unix (where the script's
+    shebang works) and to cmd.exe on Windows (where it doesn't).
+    """
+    if is_windows():
+        command = f'python "{hook_path}" --codex'
+    else:
+        command = f"{shlex.quote(hook_path)} --codex"
+    return {
+        "matcher": CODEX_SECURITY_MATCHER,
+        "hooks": [
+            {"type": "command", "command": command, "timeout": CODEX_SECURITY_TIMEOUT}
+        ],
+    }
+
+
+def codex_hook_trust_hash(event_key, group):
+    """The ``trusted_hash`` Codex records when /hooks approves ``group``.
+
+    Mirrors ``hook_hash()`` in codex-rs hooks/src/engine/discovery.rs:
+    sha256 over key-sorted compact JSON of the event's snake_case label plus
+    the matcher group, with unset optional fields omitted and ``async``
+    always present. Handles one command handler per group, which is all we
+    install.
+    """
+    identity = {
+        "event_name": event_key,
+        "matcher": group["matcher"],
+        "hooks": [{"async": False, **handler} for handler in group["hooks"]],
+    }
+    blob = json.dumps(
+        identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def codex_security_hook_trusted(hooks_file, group_index, group):
+    """Whether Codex will run our hook: True, False, or None if unknown.
+
+    Codex skips a user hook until /hooks approves it, and treats it as
+    modified (skipped again) once its command, matcher or timeout changes.
+    Approval lives in ``$CODEX_HOME/config.toml`` under
+    ``[hooks.state."<hooks.json path>:pre_tool_use:<group>:<handler>"]``.
+    """
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        return None
+
+    config_file = os.path.join(get_codex_home(), "config.toml")
+    try:
+        with open(config_file, "rb") as f:
+            config = tomllib.load(f)
+    except FileNotFoundError:
+        return False
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+
+    key = f"{os.path.abspath(hooks_file)}:pre_tool_use:{group_index}:0"
+    state = config.get("hooks", {}).get("state", {}).get(key, {})
+    return state.get("enabled") is not False and state.get(
+        "trusted_hash"
+    ) == codex_hook_trust_hash("pre_tool_use", group)
+
+
+def codex_security_init(tracker, dry_run=False):
+    """
+    Install the security hook for Codex (all projects).
+    Merges a PreToolUse group into ``$CODEX_HOME/hooks.json`` without
+    touching other hooks.
+
+    Like the Claude hook, the command runs the in-repo script directly.
+    Codex then skips it until the user approves it in /hooks, so this
+    reports whether that approval is on record and reminds the user if not.
+    """
+    print_title("Codex Security Hooks")
+
+    hook_path = SECURITY_HOOK_SCRIPT
+    codex_home = get_codex_home()
+    hooks_file = os.path.join(codex_home, "hooks.json")
+    group = _codex_security_hook_entry(hook_path)
+
+    # ~/.codex belongs to Codex, which creates it on first run.
+    if not os.path.isdir(codex_home):
+        print_hint(
+            f"Skipping: {codex_home} not found (Codex not set up). "
+            "Re-run with --codex-security after running Codex once."
+        )
+        return None
+
+    if dry_run:
+        print(f"\n{colors.HINT}DRY RUN MODE - Would perform these actions:{colors.END}")
+        print(f"  1. Use hook script in-place: {hook_path}")
+        if os.path.exists(hooks_file):
+            print(f"  2. Backup: {hooks_file} -> {hooks_file}.backup-codex-security")
+            print(f"  3. Merge security hook into: {hooks_file}")
+        else:
+            print(f"  2. Create: {hooks_file} with security hook")
+        print(f"\n{colors.HINT}Would add to {hooks_file}:{colors.END}")
+        print(json.dumps({"hooks": {"PreToolUse": [group]}}, indent=2))
+        print(f"\n{colors.HINT}Run without --dry-run to apply changes{colors.END}")
+        return True
+
+    if not os.path.exists(hook_path):
+        print_error(f"Hook script not found: {hook_path}")
+        return False
+
+    config = {}
+    if os.path.exists(hooks_file):
+        try:
+            with open(hooks_file, "r", encoding="utf-8") as f:
+                config = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            print_error(f"Cannot read {hooks_file}: {e}")
+            return False
+        backup = hooks_file + ".backup-codex-security"
+        shutil.copy(hooks_file, backup)
+        print_hint(f"Backed up hooks to: {backup}")
+
+    # Replace an earlier copy where it stands: Codex keys approval by the
+    # group's position, so moving it would cost the user a re-approval.
+    groups = config.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    ours = [i for i, g in enumerate(groups) if _is_security_hook_entry(g)]
+    if ours:
+        index = ours[0]
+        groups[index] = group
+        for i in reversed(ours[1:]):
+            del groups[i]
+    else:
+        index = len(groups)
+        groups.append(group)
+
+    temp_file = hooks_file + ".tmp"
+    with open(temp_file, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(config, f, indent=2)
+        f.write("\n")
+    os.replace(temp_file, hooks_file)
+
+    log_file = os.path.join(codex_home, CODEX_SECURITY_LOG)
+    print("✓ Codex security hook installed")
+    print_hint(f"  Hook script: {hook_path}")
+    print_hint(f"  Hooks file:  {hooks_file}")
+    print_hint(f"  Log file:    {log_file} (created on first block)")
+
+    trusted = codex_security_hook_trusted(hooks_file, index, group)
+    if trusted:
+        print_hint("  Approved in Codex /hooks; restart Codex if it is running")
+    else:
+        if trusted is None:
+            state = "Could not confirm the hook is approved in Codex"
+        else:
+            state = "Codex will not run the security hook until you approve it"
+        print_warning(
+            f"{state}: start `codex`, run /hooks, and trust the PreToolUse "
+            f"entry from {hooks_file}",
+            remind=f"{state}: run /hooks in `codex` and trust the PreToolUse "
+            f"entry from {hooks_file}.",
+        )
+
+    return True
+
+
+def codex_security_remove(dry_run=False):
+    """Remove the Codex security hook from ``$CODEX_HOME/hooks.json``."""
+    print_title("Remove Codex Security Hooks")
+
+    hooks_file = os.path.join(get_codex_home(), "hooks.json")
+
+    if not os.path.exists(hooks_file):
+        print_hint(f"No Codex hooks file at {hooks_file}")
+        return True
+
+    if dry_run:
+        print(f"\n{colors.HINT}DRY RUN MODE - Would perform these actions:{colors.END}")
+        print(f"  1. Backup: {hooks_file} → {hooks_file}.backup-before-removal")
+        print(f"  2. Remove security hook from: {hooks_file}")
+        print(f"\n{colors.HINT}Run without --dry-run to apply changes{colors.END}")
+        return True
+
+    try:
+        with open(hooks_file, "r", encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        print_error(f"Cannot read {hooks_file}: {e}")
+        return False
+
+    groups = config.get("hooks", {}).get("PreToolUse", [])
+    kept = [g for g in groups if not _is_security_hook_entry(g)]
+    removed_count = len(groups) - len(kept)
+    if removed_count == 0:
+        print_hint("No security hooks found to remove")
+        return True
+
+    backup = hooks_file + ".backup-before-removal"
+    shutil.copy(hooks_file, backup)
+    print_hint(f"Backed up hooks to: {backup}")
+
+    if kept:
+        config["hooks"]["PreToolUse"] = kept
+    else:
+        del config["hooks"]["PreToolUse"]
+        if not config["hooks"]:
+            del config["hooks"]
+
+    if config:
+        temp_file = hooks_file + ".tmp"
+        with open(temp_file, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(config, f, indent=2)
+            f.write("\n")
+        os.replace(temp_file, hooks_file)
+    else:
+        os.remove(hooks_file)
+
+    print(f"✓ Removed {removed_count} security hook(s)")
+    print_hint("Restart Codex for changes to take effect")
     return True
 
 
@@ -6351,7 +6588,7 @@ def uninstall_firefox_claude(target_dir=None, dry_run=False):
 
 
 def show_claude_security_log():
-    """Show blocked access log from security hooks."""
+    """Show blocked access log from the Claude Code security hook."""
     print_title("Claude Security Blocks Log")
 
     log_file = os.path.join(get_home_dir(), ".claude", "security-blocks.log")
@@ -6364,6 +6601,16 @@ def show_claude_security_log():
     if not os.path.exists(log_file) and os.path.exists(legacy_log):
         log_file = legacy_log
 
+    return _show_security_log(log_file)
+
+
+def show_codex_security_log():
+    """Show blocked access log from the Codex security hook."""
+    print_title("Codex Security Blocks Log")
+    return _show_security_log(os.path.join(get_codex_home(), CODEX_SECURITY_LOG))
+
+
+def _show_security_log(log_file):
     if not os.path.exists(log_file):
         print_hint(f"No log file found at: {log_file}")
         print_hint("This means no access has been blocked yet")
@@ -6478,10 +6725,12 @@ Examples:
   python3 setup.py --dev-tools ruff black # Install specific dev tools
   python3 setup.py --dry-run --mozilla --dev-tools # Preview full setup
   python3 setup.py --claude-security  # Install Claude Code security hooks
+  python3 setup.py --codex-security   # Install Codex security hook
   python3 setup.py --claude-session-sync  # Install claude-session-sync transcript export tool
-  python3 setup.py --all              # Install everything (dotfiles + git + mozilla + dev-tools + claude-security + claude-session-sync)
+  python3 setup.py --all              # Install everything (dotfiles + git + mozilla + dev-tools + claude-security + codex-security + claude-session-sync)
   python3 setup.py --show-claude-hooks # Show installed hooks
   python3 setup.py --remove-claude-security # Remove security hooks
+  python3 setup.py --remove-codex-security # Remove Codex security hook
   python3 setup.py --install-firefox-claude # Install Firefox Claude settings (prompts for path)
   python3 setup.py --install-firefox-claude /path/to/firefox # Install to specific path
   python3 setup.py --install-firefox-codex # Install Firefox Codex settings (prompts for path)
@@ -6525,6 +6774,11 @@ Examples:
         help="Install Claude Code security hooks (system-wide, blocks access to credentials)",
     )
     parser.add_argument(
+        "--codex-security",
+        action="store_true",
+        help="Install the same security hook for Codex (all projects, blocks access to credentials)",
+    )
+    parser.add_argument(
         "--claude-session-sync",
         action="store_true",
         help="Install claude-session-sync transcript export tool",
@@ -6533,6 +6787,11 @@ Examples:
         "--remove-claude-security",
         action="store_true",
         help="Remove Claude Code security hooks",
+    )
+    parser.add_argument(
+        "--remove-codex-security",
+        action="store_true",
+        help="Remove the Codex security hook",
     )
     parser.add_argument(
         "--show-claude-hooks",
@@ -6545,9 +6804,14 @@ Examples:
         help="Show log of blocked access attempts",
     )
     parser.add_argument(
+        "--show-codex-security-log",
+        action="store_true",
+        help="Show log of access attempts blocked in Codex",
+    )
+    parser.add_argument(
         "--all",
         action="store_true",
-        help="Install all components (dotfiles + git + mozilla + dev-tools + claude-security + claude-session-sync)",
+        help="Install all components (dotfiles + git + mozilla + dev-tools + claude-security + codex-security + claude-session-sync)",
     )
     parser.add_argument(
         "--install-firefox-claude",
@@ -6602,9 +6866,15 @@ Examples:
     if args.show_claude_security_log:
         return 0 if show_claude_security_log() else 1
 
+    if args.show_codex_security_log:
+        return 0 if show_codex_security_log() else 1
+
     # Handle removal command (don't need tracker)
     if args.remove_claude_security:
         return 0 if claude_security_remove(DRY_RUN) else 1
+
+    if args.remove_codex_security:
+        return 0 if codex_security_remove(DRY_RUN) else 1
 
     # Handle Firefox project overlay installs/uninstalls (standalone commands)
     if args.install_firefox_claude is not None:
@@ -6626,6 +6896,7 @@ Examples:
         args.mozilla = args.mozilla or []
         args.dev_tools = args.dev_tools or []
         args.claude_security = True
+        args.codex_security = True
         args.claude_session_sync = True
 
     # Bootstrap only makes sense as the head of the mozilla steps.
@@ -6644,6 +6915,9 @@ Examples:
         "dev-tools": dev_tools_init(args.dev_tools, tracker),
         "claude-security": (
             claude_security_init(tracker, DRY_RUN) if args.claude_security else None
+        ),
+        "codex-security": (
+            codex_security_init(tracker, DRY_RUN) if args.codex_security else None
         ),
         "claude-session-sync": (
             claude_session_sync_init(tracker, DRY_RUN)
