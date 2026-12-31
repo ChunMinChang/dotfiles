@@ -609,7 +609,9 @@ class TestClaudeSecurityIntegration(unittest.TestCase):
         )
 
         self.assertIn("Claude Code Security Hooks", result.stdout)
-        self.assertIn("Would add to ~/.claude.json:", result.stdout)
+        self.assertIn(
+            f"Would add to {setup.get_claude_settings_file()}:", result.stdout
+        )
         self.assertEqual(result.returncode, 0)
 
     def test_remove_claude_security_flag_recognized(self):
@@ -647,6 +649,159 @@ class TestClaudeSecurityIntegration(unittest.TestCase):
 
         self.assertIn("Claude Code Security Hooks", result.stdout)
         self.assertEqual(result.returncode, 0)
+
+
+class TestClaudeSecurity(unittest.TestCase):
+    """The Claude Code security hook in ~/.claude/settings.json."""
+
+    OTHER = {"matcher": "Edit", "hooks": [{"type": "command", "command": "x"}]}
+    STALE = {
+        "matcher": "Read|Bash|Grep|Glob",
+        "hooks": [{"type": "command", "command": "/old/security-read-blocker.py"}],
+    }
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.settings_file = os.path.join(self.home, ".claude", "settings.json")
+        self.state_file = os.path.join(self.home, ".claude.json")
+        self._patches = [
+            patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home}),
+            patch("builtins.print"),
+        ]
+        for p in self._patches:
+            p.start()
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)  # restored by patch.dict
+
+    def tearDown(self):
+        for p in reversed(self._patches):
+            p.stop()
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def _write(self, path, content):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content if isinstance(content, str) else json.dumps(content))
+
+    def _load(self, path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def _ours(self):
+        return setup._claude_security_hook_entry(setup.SECURITY_HOOK_SCRIPT)
+
+    def _install(self):
+        return setup.claude_security_init(setup.ChangeTracker())
+
+    def test_installs_into_settings_not_claude_json(self):
+        # Claude Code reads user hooks only from settings.json. The hook once
+        # went to ~/.claude.json, where it never ran.
+        self.assertTrue(self._install())
+        self.assertEqual(
+            self._load(self.settings_file), {"hooks": {"PreToolUse": [self._ours()]}}
+        )
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_merges_and_is_idempotent(self):
+        before = {
+            "model": "opus",
+            "hooks": {
+                "PreToolUse": [self.OTHER, self.STALE],
+                "PostToolUse": [self.OTHER],
+            },
+        }
+        self._write(self.settings_file, before)
+        for _ in range(2):
+            self.assertTrue(self._install())
+            self.assertEqual(
+                self._load(self.settings_file),
+                {
+                    "model": "opus",
+                    "hooks": {
+                        "PreToolUse": [self.OTHER, self._ours()],
+                        "PostToolUse": [self.OTHER],
+                    },
+                },
+            )
+        self.assertTrue(os.path.isfile(self.settings_file + ".backup-claude-security"))
+
+    def test_moves_entry_out_of_claude_json(self):
+        state = {"numStartups": 3, "history": "caf\u00e9 \ud83d"}
+        self._write(self.state_file, {**state, "hooks": {"PreToolUse": [self.STALE]}})
+        original = self._load(self.state_file)
+        self.assertTrue(self._install())
+        self.assertEqual(self._load(self.state_file), state)
+        self.assertEqual(
+            self._load(self.state_file + ".backup-claude-security"), original
+        )
+
+    def test_claude_json_without_our_hook_is_untouched(self):
+        content = '{"hooks":   {"PreToolUse": []}}'
+        self._write(self.state_file, content)
+        self.assertTrue(self._install())
+        with open(self.state_file, encoding="utf-8") as f:
+            self.assertEqual(f.read(), content)
+
+    def test_unreadable_settings_are_left_alone(self):
+        self._write(self.settings_file, "{not json")
+        self._write(self.state_file, {"hooks": {"PreToolUse": [self.STALE]}})
+        self.assertFalse(self._install())
+        with open(self.settings_file, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{not json")
+        self.assertIn("hooks", self._load(self.state_file))
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_keeps_file_mode(self):
+        self._write(self.settings_file, {})
+        self._write(self.state_file, {"hooks": {"PreToolUse": [self.STALE]}})
+        os.chmod(self.settings_file, 0o640)
+        os.chmod(self.state_file, 0o600)
+        self.assertTrue(self._install())
+        for path, mode in ((self.settings_file, 0o640), (self.state_file, 0o600)):
+            for name in (path, path + ".backup-claude-security"):
+                self.assertEqual(os.stat(name).st_mode & 0o777, mode, name)
+
+    @requires_symlinks
+    def test_writes_through_symlinked_settings(self):
+        real = os.path.join(self.home, "repo", "settings.json")
+        self._write(real, {"model": "opus"})
+        os.makedirs(os.path.dirname(self.settings_file))
+        os.symlink(real, self.settings_file)
+        self.assertTrue(self._install())
+        self.assertTrue(os.path.islink(self.settings_file))
+        self.assertIn("hooks", self._load(real))
+
+    def test_honors_claude_config_dir(self):
+        config_dir = os.path.join(self.home, "elsewhere")
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": config_dir}):
+            self.assertTrue(self._install())
+        self.assertIn("hooks", self._load(os.path.join(config_dir, "settings.json")))
+        self.assertFalse(os.path.exists(self.settings_file))
+
+    def test_dry_run_changes_nothing(self):
+        self._write(self.state_file, {"hooks": {"PreToolUse": [self.STALE]}})
+        self.assertTrue(setup.claude_security_init(setup.ChangeTracker(), True))
+        self.assertTrue(setup.claude_security_remove(True))
+        self.assertEqual(os.listdir(self.home), [".claude.json"])
+        self.assertIn("hooks", self._load(self.state_file))
+
+    def test_remove_clears_both_files_and_keeps_the_rest(self):
+        hooks = {"PreToolUse": [self.STALE, self.OTHER]}
+        self._write(self.settings_file, {"model": "opus", "hooks": hooks})
+        self._write(self.state_file, {"n": 1, "hooks": {"PreToolUse": [self.STALE]}})
+        self.assertTrue(setup.claude_security_remove())
+        self.assertEqual(
+            self._load(self.settings_file),
+            {"model": "opus", "hooks": {"PreToolUse": [self.OTHER]}},
+        )
+        self.assertEqual(self._load(self.state_file), {"n": 1})
+
+    def test_command_per_platform(self):
+        def command(windows, path):
+            with patch.object(setup, "is_windows", return_value=windows):
+                return setup._claude_security_hook_entry(path)["hooks"][0]["command"]
+
+        self.assertEqual(command(False, "/a b/hook.py"), "'/a b/hook.py'")
+        self.assertEqual(command(True, "C:\\a b\\hook.py"), 'python "C:/a b/hook.py"')
 
 
 class TestCodexSecurity(unittest.TestCase):
@@ -3686,26 +3841,8 @@ def run_tests():
     suite = unittest.TestSuite()
 
     # Add all test classes
-    suite.addTests(loader.loadTestsFromTestCase(TestPlatformHelpers))
-    suite.addTests(loader.loadTestsFromTestCase(TestSymlinkCapabilityProbe))
-    suite.addTests(loader.loadTestsFromTestCase(TestWindowsElevationProbes))
-    suite.addTests(loader.loadTestsFromTestCase(TestLinkFunction))
-    suite.addTests(loader.loadTestsFromTestCase(TestIsToolFunction))
-    suite.addTests(loader.loadTestsFromTestCase(TestBashCommandGenerators))
-    suite.addTests(loader.loadTestsFromTestCase(TestAppendNonexistentLinesToFile))
-    suite.addTests(loader.loadTestsFromTestCase(TestVerifySymlinks))
-    suite.addTests(loader.loadTestsFromTestCase(TestVerifyFileReadability))
-    suite.addTests(loader.loadTestsFromTestCase(TestVerifyBashSyntax))
-    suite.addTests(loader.loadTestsFromTestCase(TestMainFunction))
-    suite.addTests(loader.loadTestsFromTestCase(TestClaudeSecurityIntegration))
-    suite.addTests(loader.loadTestsFromTestCase(TestInstallFirefoxClaude))
-    suite.addTests(loader.loadTestsFromTestCase(TestInstallFirefoxCodex))
-    suite.addTests(loader.loadTestsFromTestCase(TestWindowsDevModeGate))
-    suite.addTests(loader.loadTestsFromTestCase(TestCommitOverlayBranchHandling))
-    suite.addTests(loader.loadTestsFromTestCase(TestPostCheckoutHookInstaller))
-    suite.addTests(loader.loadTestsFromTestCase(TestPostCheckoutHookRematerializes))
-    suite.addTests(loader.loadTestsFromTestCase(TestStuckClaudeOverlayAutoSwitch))
-    suite.addTests(loader.loadTestsFromTestCase(TestMozillaCliTools))
+    # Every class in this file: a hand-kept list silently skipped new ones.
+    suite.addTests(loader.loadTestsFromModule(sys.modules[__name__]))
 
     # Run tests with verbose output
     runner = unittest.TextTestRunner(verbosity=2)

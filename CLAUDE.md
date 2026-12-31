@@ -276,8 +276,8 @@ skips it without failing `git_init()`.
 
 ## Security hooks (`agent-hooks/security-read-blocker.py`)
 
-One script, two installers: `claude_security_init()` (`~/.claude.json`)
-and `codex_security_init()` (`$CODEX_HOME/hooks.json`). Both point the
+One script, two installers: `claude_security_init()`
+(`~/.claude/settings.json`) and `codex_security_init()` (`$CODEX_HOME/hooks.json`). Both point the
 hook command at the in-repo script, and `--all` runs both.
 
 - **Moving or renaming the script disables installed hooks without a
@@ -289,6 +289,12 @@ hook command at the in-repo script, and `--all` runs both.
   `_is_security_hook_entry()` finds old entries by it, which is what
   lets a re-run replace an old-path entry instead of adding a second.
 
+- **Claude Code reads user hooks only from `settings.json`.** The
+  installer used `~/.claude.json` until 2026-12-31, so the hook never ran,
+  and every test passed because they only checked the file we wrote. After
+  touching the installer, check a live session: ask it to run
+  `echo .arcrc`, which must be blocked. `~/.claude.json` is Claude Code's
+  own state file; we only remove our old entry from it.
 - **The payloads already match.** Codex sends every shell command
   (`exec_command`, unified exec) to PreToolUse as `tool_name: "Bash"`
   with `tool_input.command` as a string, and blocks on exit 2 with
@@ -314,6 +320,12 @@ hook command at the in-repo script, and `--all` runs both.
   would cost a re-approval whenever another group follows ours.
 - `$CODEX_HOME` belongs to Codex. If it is missing, the step is
   skipped (`None`), never created.
+- **The Bash check has to follow `cd`.** Most agent commands are
+  `cd <repo> && rg ...`, and `rg` with no path searches the current
+  directory. Using the payload's `cwd` instead blocks all of those in a
+  session started in `~`, which is above `~/.ssh`. Before changing the
+  check, replay the commands in `~/.claude/projects` through
+  `check_bash_command()` and look at what is newly blocked.
 - Both hooks fail open (Codex's default `onFailure` is continue), the
   same as Claude Code's non-2 exits.
 
@@ -359,7 +371,7 @@ See [README.md](README.md#testing) for how to run tests.
 
 **Test suites:**
 
-- `test_setup.py` - 186 tests (symlinks, file ops, main flow,
+- `test_setup.py` - 197 tests (symlinks, file ops, main flow,
   Windows elevation/Dev Mode probes, Windows Dev Mode commit
   gate, claude-overlay branch-exists handling, stuck-state
   auto-switch, Windows post-checkout hook for re-materializing
@@ -367,7 +379,8 @@ See [README.md](README.md#testing) for how to run tests.
 - `test_shell_utils.sh` - 27 tests (functions, git utils,
   Test Suite 6's guards against bash-isms that break zsh, and
   Test Suite 8's guards on the bootstrap-Node PATH entry)
-- `test_security_hooks.py` - 26 tests (security hooks, incl. `--codex`)
+- `test_security_hooks.py` - 31 tests (security hooks, incl. `--codex`;
+  `check_hook()` runs cases against a throwaway home)
 - `test_prompt_colors.sh` - 22 tests (prompt colors; the 12 zsh
   assertions report as skipped, not failed, when zsh is absent)
 - `claude/test_session_sync.py` - 56 tests (parsing, rendering, manifest, discovery, env var)

@@ -3863,52 +3863,149 @@ def _is_security_hook_entry(entry):
     )
 
 
+def _read_hook_config(path):
+    """Parse a JSON config file: {} if it is missing, None if it is unusable."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            config = json.load(f)
+        if not isinstance(config, dict):
+            raise ValueError("not a JSON object")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print_error(f"Cannot read {path}: {e}")
+        return None
+    return config
+
+
+def _write_hook_config(path, config, backup_suffix):
+    """Back up path, then replace it atomically.
+
+    Writes through a symlink and keeps the file's mode: ~/.claude.json and
+    settings.json can hold secrets, so a new file is private to the user.
+    """
+    target = os.path.realpath(path)
+    temp_file = target + ".tmp"
+    with open(
+        temp_file,
+        "w",
+        encoding="utf-8",
+        errors="backslashreplace",  # a lone surrogate becomes its JSON escape
+        newline="\n",
+        opener=lambda name, flags: os.open(name, flags, 0o600),
+    ) as f:
+        json.dump(config, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    if os.path.exists(target):
+        shutil.copymode(target, temp_file)
+        shutil.copy(target, path + backup_suffix)
+        print_hint(f"Backed up {path} to: {path}{backup_suffix}")
+    os.replace(temp_file, target)
+
+
+def _put_security_hook(config, group):
+    """Add our PreToolUse group to config and return its index.
+
+    An earlier copy is replaced where it stands: Codex keys its approval by
+    the group's position, so moving it would cost the user a re-approval.
+    """
+    groups = config.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    ours = [i for i, g in enumerate(groups) if _is_security_hook_entry(g)]
+    if not ours:
+        groups.append(group)
+        return len(groups) - 1
+    groups[ours[0]] = group
+    for i in reversed(ours[1:]):
+        del groups[i]
+    return ours[0]
+
+
+def _drop_security_hook(config):
+    """Remove our PreToolUse groups from config and return how many there were."""
+    hooks = config.get("hooks") or {}
+    groups = hooks.get("PreToolUse") or []
+    kept = [g for g in groups if not _is_security_hook_entry(g)]
+    if len(kept) == len(groups):
+        return 0
+    if kept:
+        hooks["PreToolUse"] = kept
+    else:
+        del hooks["PreToolUse"]
+        if not hooks:
+            del config["hooks"]
+    return len(groups) - len(kept)
+
+
+def get_claude_settings_file():
+    """Claude Code's user settings, the only user-level file it reads hooks from."""
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(
+        get_home_dir(), ".claude"
+    )
+    return os.path.join(normalize_path(config_dir), "settings.json")
+
+
+def get_claude_state_file():
+    """~/.claude.json, where we used to put the hook. Claude Code ignores hooks there."""
+    return os.path.join(get_home_dir(), ".claude.json")
+
+
+def _claude_security_hook_entry(hook_path):
+    """The PreToolUse matcher group we put in Claude Code's settings.
+
+    Claude Code runs the command with sh, or on Windows with Git Bash or
+    PowerShell. Neither of those runs a .py file reliably, and Git Bash eats
+    unquoted backslashes.
+    """
+    if is_windows():
+        command = 'python "{}"'.format(hook_path.replace("\\", "/"))
+    else:
+        command = shlex.quote(hook_path)
+    return {
+        "matcher": "Read|Bash|Grep|Glob",
+        "hooks": [{"type": "command", "command": command, "timeout": 5}],
+    }
+
+
 def claude_security_init(tracker, dry_run=False):
     """
     Install Claude Code security hooks (system-wide).
-    Merges hooks into ~/.claude.json without overwriting existing hooks.
+    Merges a PreToolUse group into ``~/.claude/settings.json`` without
+    touching other hooks or settings.
 
     The hook command points directly at the in-repo script
     ``<repo>/agent-hooks/security-read-blocker.py``. No deployed copy or
     extra ``$HOME`` directory is created. Block events are appended
     to ``~/.claude/security-blocks.log``.
+
+    Earlier versions registered the hook in ``~/.claude.json``, where Claude
+    Code never looks for hooks, so it never ran. That entry is removed.
     """
     print_title("Claude Code Security Hooks")
 
     hook_path = SECURITY_HOOK_SCRIPT
-    claude_config = os.path.join(get_home_dir(), ".claude.json")
+    settings_file = get_claude_settings_file()
+    state_file = get_claude_state_file()
+    group = _claude_security_hook_entry(hook_path)
     legacy_dir = os.path.join(get_home_dir(), ".dotfiles-claude-hooks")
     log_file = os.path.join(get_home_dir(), ".claude", "security-blocks.log")
 
     if dry_run:
         print(f"\n{colors.HINT}DRY RUN MODE - Would perform these actions:{colors.END}")
-        print(f"  1. Use hook script in-place: {hook_path}")
-
-        if os.path.exists(claude_config):
+        print(f"  - Use hook script in-place: {hook_path}")
+        if os.path.exists(settings_file):
             print(
-                f"  2. Backup: {claude_config} -> {claude_config}.backup-claude-security"
+                f"  - Backup: {settings_file} -> {settings_file}.backup-claude-security"
             )
-            print(f"  3. Merge security hooks into: {claude_config}")
+            print(f"  - Merge security hook into: {settings_file}")
         else:
-            print(f"  2. Create: {claude_config} with security hooks")
-
+            print(f"  - Create: {settings_file} with security hook")
+        if _drop_security_hook(_read_hook_config(state_file) or {}):
+            print(f"  - Remove the old entry, which never ran, from: {state_file}")
         if os.path.isdir(legacy_dir):
-            print(f"  4. Clean up legacy dir: {legacy_dir}")
+            print(f"  - Clean up legacy dir: {legacy_dir}")
 
-        print(f"\n{colors.HINT}Would add to ~/.claude.json:{colors.END}")
-        security_hook_config = {
-            "hooks": {
-                "PreToolUse": [
-                    {
-                        "matcher": "Read|Bash|Grep|Glob",
-                        "hooks": [
-                            {"type": "command", "command": str(hook_path), "timeout": 5}
-                        ],
-                    }
-                ]
-            }
-        }
-        print(json.dumps(security_hook_config, indent=2))
+        print(f"\n{colors.HINT}Would add to {settings_file}:{colors.END}")
+        print(json.dumps({"hooks": {"PreToolUse": [group]}}, indent=2))
         print(f"\n{colors.HINT}Run without --dry-run to apply changes{colors.END}")
         return True
 
@@ -3917,44 +4014,22 @@ def claude_security_init(tracker, dry_run=False):
         print_error(f"Hook script not found: {hook_path}")
         return False
 
-    # 2. Backup and load ~/.claude.json
-    if os.path.exists(claude_config):
-        backup = os.path.dirname(claude_config) + "/.claude.json.backup-claude-security"
-        shutil.copy(claude_config, backup)
-        print_hint(f"Backed up config to: {backup}")
+    # 2. Merge the hook into the settings.
+    settings = _read_hook_config(settings_file)
+    if settings is None:
+        return False
+    _put_security_hook(settings, group)
+    os.makedirs(os.path.dirname(settings_file), exist_ok=True)
+    _write_hook_config(settings_file, settings, ".backup-claude-security")
 
-        with open(claude_config, "r", encoding="utf-8") as f:
-            config = json.load(f)
-    else:
-        config = {}
-        print_hint("Creating new ~/.claude.json")
+    # 3. Drop the entry earlier versions left in ~/.claude.json. Running
+    # Claude Code sessions write that file too, so touch it only if needed.
+    state = _read_hook_config(state_file)
+    if state and _drop_security_hook(state):
+        _write_hook_config(state_file, state, ".backup-claude-security")
+        print_hint(f"Removed the old entry, which never ran, from {state_file}")
 
-    # 3. Merge security hooks (non-destructive). Replace any prior
-    # security-read-blocker.py entry (e.g. pointing at the legacy
-    # ~/.dotfiles-claude-hooks/ path) so the command field stays
-    # pointed at the current in-repo script.
-    if "hooks" not in config:
-        config["hooks"] = {}
-    if "PreToolUse" not in config["hooks"]:
-        config["hooks"]["PreToolUse"] = []
-
-    config["hooks"]["PreToolUse"] = [
-        e for e in config["hooks"]["PreToolUse"] if not _is_security_hook_entry(e)
-    ]
-    config["hooks"]["PreToolUse"].append(
-        {
-            "matcher": "Read|Bash|Grep|Glob",
-            "hooks": [{"type": "command", "command": str(hook_path), "timeout": 5}],
-        }
-    )
-
-    # 4. Write back atomically
-    temp_file = claude_config + ".tmp"
-    with open(temp_file, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(config, f, indent=2)
-    os.replace(temp_file, claude_config)
-
-    # 5. Migrate away from the legacy ~/.dotfiles-claude-hooks/ directory
+    # 4. Migrate away from the legacy ~/.dotfiles-claude-hooks/ directory
     # if a previous install left it behind. Move any existing log file
     # into ~/.claude/ so audit history is preserved.
     if os.path.isdir(legacy_dir):
@@ -3973,126 +4048,94 @@ def claude_security_init(tracker, dry_run=False):
             print_warning(f"Legacy dir {legacy_dir} is non-empty; left in place")
 
     print("✓ Claude Code security hooks installed")
-    print_hint(f"  Hook script: {hook_path}")
-    print_hint(f"  Config file: {claude_config}")
-    print_hint(f"  Log file:    {log_file} (created on first block)")
-    print("")
-    print_warning("IMPORTANT: Restart Claude Code for hooks to take effect")
+    print_hint(f"  Hook script:   {hook_path}")
+    print_hint(f"  Settings file: {settings_file}")
+    print_hint(f"  Log file:      {log_file} (created on first block)")
+    print_hint("  Run /hooks in Claude Code to check it; restart if it is not listed")
 
     return True
 
 
 def claude_security_remove(dry_run=False):
-    """Remove Claude Code security hooks from ~/.claude.json."""
+    """Remove Claude Code security hooks from its settings and ~/.claude.json."""
     print_title("Remove Claude Security Hooks")
 
-    claude_config = os.path.join(get_home_dir(), ".claude.json")
+    ok = True
+    removed_count = 0
+    for path in (get_claude_settings_file(), get_claude_state_file()):
+        config = _read_hook_config(path)
+        if config is None:
+            ok = False
+            continue
+        count = _drop_security_hook(config)
+        if not count:
+            continue
+        removed_count += count
+        if dry_run:
+            print(f"  Would back up: {path} -> {path}.backup-before-removal")
+            print(f"  Would remove {count} security hook(s) from: {path}")
+        else:
+            _write_hook_config(path, config, ".backup-before-removal")
 
-    if not os.path.exists(claude_config):
-        print_warning("No Claude config found at ~/.claude.json")
-        return True
-
-    if dry_run:
-        print(f"\n{colors.HINT}DRY RUN MODE - Would perform these actions:{colors.END}")
-        print(f"  1. Backup: {claude_config} → {claude_config}.backup-before-removal")
-        print(f"  2. Remove security hooks from: {claude_config}")
-        print(f"\n{colors.HINT}Run without --dry-run to apply changes{colors.END}")
-        return True
-
-    # Backup
-    backup = os.path.dirname(claude_config) + "/.claude.json.backup-before-removal"
-    shutil.copy(claude_config, backup)
-    print_hint(f"Backed up config to: {backup}")
-
-    # Load config
-    with open(claude_config, "r", encoding="utf-8") as f:
-        config = json.load(f)
-
-    # Remove security hooks
-    if "hooks" not in config or "PreToolUse" not in config["hooks"]:
-        print_hint("No hooks found in config")
-        return True
-
-    original_count = len(config["hooks"]["PreToolUse"])
-
-    # Filter out security hooks
-    config["hooks"]["PreToolUse"] = [
-        hook_entry
-        for hook_entry in config["hooks"]["PreToolUse"]
-        if not _is_security_hook_entry(hook_entry)
-    ]
-
-    removed_count = original_count - len(config["hooks"]["PreToolUse"])
-
-    if removed_count > 0:
-        # Clean up empty arrays
-        if len(config["hooks"]["PreToolUse"]) == 0:
-            del config["hooks"]["PreToolUse"]
-
-        if len(config["hooks"]) == 0:
-            del config["hooks"]
-
-        # Write back atomically
-        temp_file = claude_config + ".tmp"
-        with open(temp_file, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(config, f, indent=2)
-
-        os.replace(temp_file, claude_config)
-
-        print(f"✓ Removed {removed_count} security hook(s)")
-        print_hint("Restart Claude Code for changes to take effect")
-    else:
+    if removed_count == 0:
         print_hint("No security hooks found to remove")
+    elif dry_run:
+        print(f"\n{colors.HINT}Run without --dry-run to apply changes{colors.END}")
+    else:
+        print(f"✓ Removed {removed_count} security hook(s)")
 
-    return True
+    return ok
 
 
 def show_claude_hooks():
-    """Show all hooks in ~/.claude.json with source identification."""
+    """Show the user-level Claude Code hooks with source identification."""
     print_title("Current Claude Hooks")
 
-    claude_config = os.path.join(get_home_dir(), ".claude.json")
+    settings_file = get_claude_settings_file()
+    config = _read_hook_config(settings_file)
+    if config is None:
+        return False
 
-    if not os.path.exists(claude_config):
-        print_warning("No Claude config found at ~/.claude.json")
-        return True
+    if not config.get("hooks"):
+        print_hint(f"No hooks configured in {settings_file}")
+    else:
+        print(f"Hooks in {settings_file}:")
+        print("=" * 60)
 
-    with open(claude_config, "r", encoding="utf-8") as f:
-        config = json.load(f)
+        for event_name, hook_entries in config["hooks"].items():
+            print(f"\n{colors.HEADER}{event_name}:{colors.END}")
 
-    if "hooks" not in config or not config["hooks"]:
-        print_hint("No hooks configured")
-        return True
+            for i, entry in enumerate(hook_entries):
+                matcher = entry.get("matcher", "N/A")
+                print(f"  [{i+1}] Matcher: {colors.OK}{matcher}{colors.END}")
 
-    print(f"Hooks in {claude_config}:")
-    print("=" * 60)
+                for j, hook in enumerate(entry.get("hooks", [])):
+                    command = hook.get("command", "")
+                    timeout = hook.get("timeout", 60)
+                    hook_type = hook.get("type", "command")
 
-    for event_name, hook_entries in config["hooks"].items():
-        print(f"\n{colors.HEADER}{event_name}:{colors.END}")
+                    # Identify source
+                    source = "Unknown"
+                    if "security-read-blocker.py" in command:
+                        source = f"{colors.WARNING}DOTFILES (security){colors.END}"
+                    elif ".dotfiles-claude-hooks" in command:
+                        source = f"{colors.WARNING}DOTFILES{colors.END}"
 
-        for i, entry in enumerate(hook_entries):
-            matcher = entry.get("matcher", "N/A")
-            print(f"  [{i+1}] Matcher: {colors.OK}{matcher}{colors.END}")
+                    print(f"      Hook {j+1}:")
+                    print(f"        Type:    {hook_type}")
+                    print(f"        Command: {command}")
+                    print(f"        Timeout: {timeout}s")
+                    print(f"        Source:  {source}")
 
-            for j, hook in enumerate(entry.get("hooks", [])):
-                command = hook.get("command", "")
-                timeout = hook.get("timeout", 60)
-                hook_type = hook.get("type", "command")
+        print("\n" + "=" * 60)
 
-                # Identify source
-                source = "Unknown"
-                if "security-read-blocker.py" in command:
-                    source = f"{colors.WARNING}DOTFILES (security){colors.END}"
-                elif ".dotfiles-claude-hooks" in command:
-                    source = f"{colors.WARNING}DOTFILES{colors.END}"
+    state_file = get_claude_state_file()
+    if _drop_security_hook(_read_hook_config(state_file) or {}):
+        print_warning(
+            f"{state_file} still has the security hook, but Claude Code ignores "
+            "hooks there. Re-run `python setup.py --claude-security`."
+        )
 
-                print(f"      Hook {j+1}:")
-                print(f"        Type:    {hook_type}")
-                print(f"        Command: {command}")
-                print(f"        Timeout: {timeout}s")
-                print(f"        Source:  {source}")
-
-    print("\n" + "=" * 60)
     return True
 
 
@@ -4218,36 +4261,11 @@ def codex_security_init(tracker, dry_run=False):
         print_error(f"Hook script not found: {hook_path}")
         return False
 
-    config = {}
-    if os.path.exists(hooks_file):
-        try:
-            with open(hooks_file, "r", encoding="utf-8") as f:
-                config = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
-            print_error(f"Cannot read {hooks_file}: {e}")
-            return False
-        backup = hooks_file + ".backup-codex-security"
-        shutil.copy(hooks_file, backup)
-        print_hint(f"Backed up hooks to: {backup}")
-
-    # Replace an earlier copy where it stands: Codex keys approval by the
-    # group's position, so moving it would cost the user a re-approval.
-    groups = config.setdefault("hooks", {}).setdefault("PreToolUse", [])
-    ours = [i for i, g in enumerate(groups) if _is_security_hook_entry(g)]
-    if ours:
-        index = ours[0]
-        groups[index] = group
-        for i in reversed(ours[1:]):
-            del groups[i]
-    else:
-        index = len(groups)
-        groups.append(group)
-
-    temp_file = hooks_file + ".tmp"
-    with open(temp_file, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(config, f, indent=2)
-        f.write("\n")
-    os.replace(temp_file, hooks_file)
+    config = _read_hook_config(hooks_file)
+    if config is None:
+        return False
+    index = _put_security_hook(config, group)
+    _write_hook_config(hooks_file, config, ".backup-codex-security")
 
     log_file = os.path.join(codex_home, CODEX_SECURITY_LOG)
     print("✓ Codex security hook installed")
@@ -4290,38 +4308,16 @@ def codex_security_remove(dry_run=False):
         print(f"\n{colors.HINT}Run without --dry-run to apply changes{colors.END}")
         return True
 
-    try:
-        with open(hooks_file, "r", encoding="utf-8") as f:
-            config = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        print_error(f"Cannot read {hooks_file}: {e}")
+    config = _read_hook_config(hooks_file)
+    if config is None:
         return False
-
-    groups = config.get("hooks", {}).get("PreToolUse", [])
-    kept = [g for g in groups if not _is_security_hook_entry(g)]
-    removed_count = len(groups) - len(kept)
+    removed_count = _drop_security_hook(config)
     if removed_count == 0:
         print_hint("No security hooks found to remove")
         return True
 
-    backup = hooks_file + ".backup-before-removal"
-    shutil.copy(hooks_file, backup)
-    print_hint(f"Backed up hooks to: {backup}")
-
-    if kept:
-        config["hooks"]["PreToolUse"] = kept
-    else:
-        del config["hooks"]["PreToolUse"]
-        if not config["hooks"]:
-            del config["hooks"]
-
-    if config:
-        temp_file = hooks_file + ".tmp"
-        with open(temp_file, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(config, f, indent=2)
-            f.write("\n")
-        os.replace(temp_file, hooks_file)
-    else:
+    _write_hook_config(hooks_file, config, ".backup-before-removal")
+    if not config:
         os.remove(hooks_file)
 
     print(f"✓ Removed {removed_count} security hook(s)")

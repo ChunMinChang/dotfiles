@@ -13,9 +13,9 @@ before a tool call: exit code 2 blocks the call, exit code 0 allows it.
 |                 | Claude Code                                | Codex                                                    |
 | --------------- | ------------------------------------------ | -------------------------------------------------------- |
 | Install         | `--claude-security`                        | `--codex-security`                                       |
-| Registered in   | `~/.claude.json`                           | `$CODEX_HOME/hooks.json`                                 |
+| Registered in   | `~/.claude/settings.json`                  | `$CODEX_HOME/hooks.json`                                 |
 | Checks          | Read, Grep, Glob (paths); Bash (commands)  | Bash (commands) only                                     |
-| Active after    | restarting Claude Code                     | approving it once in `/hooks`, then restarting Codex     |
+| Active after    | installing; check with `/hooks`            | approving it once in `/hooks`, then restarting Codex     |
 | Log             | `~/.claude/security-blocks.log`            | `$CODEX_HOME/security-blocks.log`                        |
 | View log        | `--show-claude-security-log`               | `--show-codex-security-log`                              |
 | Remove          | `--remove-claude-security`                 | `--remove-codex-security`                                |
@@ -36,15 +36,24 @@ python setup.py --claude-security --dry-run  # Preview
 
 The installer:
 
-1. Backs up `~/.claude.json` to `~/.claude.json.backup-claude-security`.
-2. Merges a `PreToolUse` entry into `~/.claude.json` whose `command`
-   points directly at `<repo>/agent-hooks/security-read-blocker.py`. No copy
-   is deployed. Re-running it replaces the entry instead of adding a
-   second one.
-3. If an earlier install left `~/.dotfiles-claude-hooks/`, moves its log
+1. Backs up `~/.claude/settings.json` to
+   `~/.claude/settings.json.backup-claude-security`.
+2. Merges a `PreToolUse` entry into `~/.claude/settings.json` whose
+   `command` points directly at
+   `<repo>/agent-hooks/security-read-blocker.py`. No copy is deployed.
+   Re-running it replaces the entry instead of adding a second one.
+3. Removes the entry that earlier versions put in `~/.claude.json`, after
+   backing that file up the same way. Claude Code does not read hooks from
+   `~/.claude.json`, so **those installs never blocked anything**: re-run
+   the installer on every machine.
+4. If an earlier install left `~/.dotfiles-claude-hooks/`, moves its log
    to `~/.claude/security-blocks.log` and removes the directory.
 
-Restart Claude Code afterwards: it loads hooks at startup.
+If `$CLAUDE_CONFIG_DIR` is set, `settings.json` is read from there instead
+of `~/.claude`.
+
+Claude Code normally picks up the change in running sessions. Run `/hooks`
+in it to check, and restart it if the hook is not listed.
 
 ### What it checks
 
@@ -61,14 +70,16 @@ payload such as:
 ```
 
 - **Read, Grep, Glob:** the path gets the full path check: safe paths,
-  the whitelist, `.env` contents, then the sensitive patterns.
-- **Bash:** the command text is checked for sensitive paths.
+  the whitelist, `.env` contents, then the sensitive patterns. Grep is
+  also blocked on a directory with a protected file below it.
+- **Bash:** the command is checked for sensitive paths, and for
+  recursive searches above a protected file.
 
 See [How the script decides](#how-the-script-decides).
 
 ### Configuration
 
-The entry in `~/.claude.json`:
+The entry in `~/.claude/settings.json`:
 
 ```json
 {
@@ -89,12 +100,15 @@ The entry in `~/.claude.json`:
 }
 ```
 
+On Windows the command is `python "<repo>/agent-hooks/security-read-blocker.py"`
+with forward slashes, because Claude Code runs it through Git Bash there.
+
 ### Inspect and remove
 
 ```bash
-python setup.py --show-claude-hooks                  # All hooks in ~/.claude.json
+python setup.py --show-claude-hooks                  # All hooks in ~/.claude/settings.json
 python setup.py --show-claude-security-log           # Last 20 blocks
-python setup.py --remove-claude-security             # Remove (backup: ~/.claude.json.backup-before-removal)
+python setup.py --remove-claude-security             # Remove (backup: settings.json.backup-before-removal)
 python setup.py --remove-claude-security --dry-run   # Preview
 ```
 
@@ -103,11 +117,15 @@ python setup.py --remove-claude-security --dry-run   # Preview
 **Not blocking:**
 
 1. `python setup.py --show-claude-hooks` should list the hook with
-   source `DOTFILES (security)`.
+   source `DOTFILES (security)`, and so should `/hooks` in Claude Code. A
+   warning about `~/.claude.json` means the install predates the fix
+   above: re-run `python setup.py --claude-security`.
 2. The script should be executable on Linux and macOS:
    `ls -l <repo>/agent-hooks/security-read-blocker.py`.
-3. Restart Claude Code.
-4. Test the script directly:
+3. Check that `~/.claude/settings.json` does not set `disableAllHooks`.
+4. Restart Claude Code, then ask it to run `echo .arcrc`. The hook blocks
+   that harmless command because it names a protected file.
+5. Test the script directly:
 
    ```bash
    echo '{"tool_name":"Read","tool_input":{"file_path":"~/.ssh/id_rsa"}}' | \
@@ -121,9 +139,9 @@ python setup.py --remove-claude-security --dry-run   # Preview
    the script moved point at `<repo>/claude/security-read-blocker.py`,
    which no longer exists, so nothing is checked. Re-run
    `python setup.py --claude-security`.
-2. Check that `~/.claude.json` parses: `python -m json.tool ~/.claude.json`.
+2. Check that the settings parse: `python -m json.tool ~/.claude/settings.json`.
 3. Look for hook errors in Claude Code's output.
-4. The timeout is 5 seconds; raise it in `~/.claude.json` if needed.
+4. The timeout is 5 seconds; raise it in `~/.claude/settings.json` if needed.
 
 **Blocking too much:** see what was blocked with
 `--show-claude-security-log`, then use the
@@ -190,15 +208,15 @@ in the same shape Claude Code uses:
 }
 ```
 
-So in Codex, every check is a check of command text. Three things from
-the path check never apply:
+So in Codex, every check is a check of a command. Three things to know:
 
 - `.env` files are not inspected: `cat .env` is allowed whatever the
   file contains.
-- `DOTFILES_CLAUDE_SECURITY_WHITELIST` and `SAFE_PATTERNS` have no
-  effect. To get past a block, use `DOTFILES_CLAUDE_SECURITY_DISABLED`.
-- A command that reaches a file without spelling out its path is
-  allowed (see [How the script decides](#how-the-script-decides)).
+- `DOTFILES_CLAUDE_SECURITY_WHITELIST` and `SAFE_PATTERNS` do not allow
+  a command that spells out a sensitive path. To get past that block, use
+  `DOTFILES_CLAUDE_SECURITY_DISABLED`.
+- A command that reaches a file without naming it is allowed (see
+  [How the script decides](#how-the-script-decides)).
 
 `--codex` changes only where blocks are logged
 (`$CODEX_HOME/security-blocks.log`) and the agent named in the message.
@@ -274,14 +292,19 @@ The `SENSITIVE_PATTERNS` list in the script:
 
 - **SSH and GPG:** `~/.ssh/id_*`, `~/.ssh/*.pem`, `~/.ssh/*_rsa`,
   `*_ed25519`, `*_ecdsa`, `*_dsa`; everything in `~/.gnupg/`
-- **Mozilla:** `~/.arcrc` (Phabricator tokens), `~/.hgrc`,
+- **Mozilla:** `~/.arcrc` (moz-phab's Phabricator API token; under
+  `~/AppData/Roaming` on Windows), `~/.hgrc`,
   `~/.moz-phab-config`, `pernosco-submit` scripts
 - **Cloud:** `~/.aws/credentials`, `~/.aws/config`, `~/.gcp/*.json`,
   `~/.azure/credentials`, `~/.config/gcloud/*credential*`
 - **Git and API tokens:** `.git-credentials` anywhere,
-  `~/.config/gh/hosts.yml`, Git Credential Manager on Windows,
-  `~/.netrc`, `~/.npmrc`, `~/.pypirc`
-- **Password stores and browsers:** `~/.password-store/`, macOS
+  `~/.config/git/credentials`, `~/.config/gh/hosts.yml`, Git Credential
+  Manager on Windows, `~/.netrc`, `~/.npmrc`, `~/.pypirc`,
+  `~/.cargo/credentials*`
+- **The agents' own logins:** `~/.claude/.credentials.json`,
+  `~/.codex/auth.json`
+- **Password stores and browsers:** `~/.password-store/`,
+  `~/.local/share/keyrings/`, macOS
   `~/Library/Keychains/`, `~/.config/1Password/`, Windows Credentials,
   Firefox `key*.db` and `logins.json` (Linux and Windows profile paths),
   and any `Cookies`, `Login Data` or `Web Data` file
@@ -306,14 +329,27 @@ order, stopping at the first that applies:
 2. Listed in `DOTFILES_CLAUDE_SECURITY_WHITELIST`: allow.
 3. A `.env` or `.env.*` file: block if it contains a keyword, else allow.
 4. Matches `SENSITIVE_PATTERNS`: block.
+5. Grep only: a protected file exists below the directory: block. Glob
+   is not, because it only lists names.
 
 Patterns are `fnmatch` globs, and `~` is expanded to your home directory.
 
-**A command** (Bash, in both agents) is blocked if its text contains any
-sensitive pattern with `*` and `~/` removed, such as `.ssh/id_` or
-`.aws/credentials`. This is a plain substring test. It catches
-`cat ~/.ssh/id_rsa`, misses `cd ~/.ssh && cat id_rsa`, and blocks a
-harmless command that mentions a path such as `.npmrc`.
+**A command** (Bash, in both agents) is blocked if any of these applies:
+
+1. Its text contains a sensitive pattern without the `~/`, such as
+   `.aws/credentials`. A `*` in the pattern matches within one shell
+   word. This also blocks a harmless command that mentions a path such
+   as `.npmrc`.
+2. One of its words, resolved like the shell would, is a protected file
+   that exists: `cat ~/.config/gh/*`, or `cd ~/.ssh && cat id_rsa`.
+3. It is a recursive search (`grep -r`, `rg`, `ag`, `ack`) of a directory
+   with a protected file below it, such as `grep -r token ~/.config`.
+
+The directory checks (step 5 for paths, step 3 for commands) look for
+files that exist and are readable, so a search is blocked only where it
+could leak something; the message names the file. Patterns that start
+with `*/`, such as `*/pernosco-submit`, are looked up only directly in
+the searched directory, and `.env` files are not looked up at all.
 
 ### Logs and messages
 
@@ -323,10 +359,13 @@ Each block appends one JSON line to the agent's log:
 {"timestamp": "2026-12-15T08:42:59.535690", "tool_name": "Bash", "file_path": "cat ~/.ssh/id_ed25519", "reason": "Bash command accessing sensitive file", "session_id": "...", "cwd": "/home/user/project"}
 ```
 
-For Bash, `file_path` holds the command. `reason` is one of
-`Contains sensitive credentials or keys`,
-`Contains sensitive environment variables` or
-`Bash command accessing sensitive file`.
+For Bash, `file_path` holds the command. `reason` is one of:
+
+- `Contains sensitive credentials or keys`
+- `Contains sensitive environment variables`
+- `Bash command accessing sensitive file`
+- `<word> refers to sensitive file <path>`
+- `Search would read sensitive file <path>; search a narrower path`
 
 The agent sees the reason on stderr:
 
@@ -385,17 +424,17 @@ re-approval.
 ### Testing
 
 ```bash
-python3 test_security_hooks.py   # The script, both agents, and setup.py flags (26 tests)
-python3 -m unittest test_setup.TestClaudeSecurityIntegration test_setup.TestCodexSecurity  # Installers
+python3 test_security_hooks.py   # The script, both agents, and setup.py flags (31 tests)
+python3 -m unittest test_setup.TestClaudeSecurity test_setup.TestCodexSecurity  # Installers
 ```
 
 `test_security_hooks.py` covers:
 
-- Hook script behavior (8 tests)
+- Hook script behavior (15 tests)
 - Logging, including `--codex` mode (4 tests)
 - setup.py integration (7 tests)
-- Hook installation (3 tests)
-- Uninstallation (1 test)
+- Hook installation (2 tests): this machine's registration, and running the
+  registered command through a shell
 - Cross-platform compatibility (1 test)
 - Documentation (2 tests)
 
@@ -415,7 +454,10 @@ python3 -m unittest test_setup.TestClaudeSecurityIntegration test_setup.TestCode
 - **Earlier reads:** data read before the hook was installed may still
   be in conversation history.
 - **Indirect reads:** a command that prints a secret without naming its
-  file (`env`, a build script, `cd ~/.ssh && cat id_rsa`) gets through.
+  file (`env`, a build script, `find ~ -exec cat {} +`) gets through. So
+  does a tool that prints its own token: when Phabricator rejects
+  moz-phab's API token, the error message contains that token, on screen
+  and in `~/.mozbuild/moz-phab/moz-phab.log`.
 - **Network access:** the hook does not stop requests to credential
   services.
 - **Codex before approval:** an unapproved hook blocks nothing.

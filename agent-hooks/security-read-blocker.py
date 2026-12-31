@@ -8,12 +8,15 @@ for shell commands (tool_name "Bash", tool_input.command), and both block
 on exit code 2 with the reason on stderr. Pass --codex when Codex runs it,
 so blocks are logged under $CODEX_HOME rather than ~/.claude.
 
-Version: 1.1.0
+Version: 1.2.0
 Part of: dotfiles (github.com/chunminchang/dotfiles)
 """
 
+import glob
 import json
 import platform
+import re
+import shlex
 import sys
 import os
 from pathlib import Path
@@ -56,6 +59,7 @@ SENSITIVE_PATTERNS = [
     "~/.gnupg/*",
     # Mozilla credentials
     "~/.arcrc",
+    "~/AppData/Roaming/.arcrc",
     "~/.hgrc",
     "~/.moz-phab-config",
     "*/pernosco-submit",
@@ -67,6 +71,7 @@ SENSITIVE_PATTERNS = [
     "~/.config/gcloud/*credential*",
     # Git credentials
     "~/.git-credentials",
+    "~/.config/git/credentials",
     "~/.config/gh/hosts.yml",
     "*/.git-credentials",
     "~/AppData/Local/GitCredentialManager/*",
@@ -74,8 +79,13 @@ SENSITIVE_PATTERNS = [
     "~/.netrc",
     "~/.npmrc",
     "~/.pypirc",
+    "~/.cargo/credentials*",
+    # The agents' own logins
+    "~/.claude/.credentials.json",
+    "~/.codex/auth.json",
     # Password managers
     "~/.password-store/*",
+    "~/.local/share/keyrings/*",
     "~/Library/Keychains/*",
     "~/.mozilla/firefox/*/key*.db",
     "~/.mozilla/firefox/*/logins.json",
@@ -122,6 +132,11 @@ SENSITIVE_KEYWORDS = [
     "TASKCLUSTER_ACCESS_TOKEN",
     "BUGZILLA_API_KEY",
 ]
+
+
+def resolve_path(path, cwd=""):
+    """Expand ~, make path absolute against cwd and collapse `..`."""
+    return os.path.normpath(os.path.join(cwd, os.path.expanduser(path)))
 
 
 def matches_pattern(file_path, pattern):
@@ -175,9 +190,9 @@ def is_whitelisted(file_path):
     if not whitelist:
         return False
 
-    expanded_path = os.path.expanduser(file_path)
+    expanded_path = resolve_path(file_path)
     return expanded_path in [
-        os.path.expanduser(p.strip()) for p in whitelist.split(os.pathsep) if p.strip()
+        resolve_path(p.strip()) for p in whitelist.split(os.pathsep) if p.strip()
     ]
 
 
@@ -216,13 +231,157 @@ def log_block(hook_input, file_path, reason):
     sys.stderr.write(f"{'='*60}\n\n")
 
 
-def check_bash_command(hook_input, command):
-    """Check if bash command accesses sensitive files."""
+def is_readable_secret(path):
+    """True if path exists, can be read, and is not explicitly allowed."""
+    return (
+        os.access(path, os.R_OK) and not is_safe_path(path) and not is_whitelisted(path)
+    )
+
+
+def existing_secrets():
+    """Protected files present on this machine.
+
+    Patterns starting with `*/` match a name anywhere, so listing those files
+    would mean walking the disk; searched_secret() looks for them instead.
+    """
+    return [
+        path
+        for pattern in SENSITIVE_PATTERNS
+        if not pattern.startswith("*/")
+        for path in map(os.path.normpath, glob.iglob(os.path.expanduser(pattern)))
+        if is_readable_secret(path)
+    ]
+
+
+def glob_covers(pattern, path, below=False):
+    """True if the shell would expand pattern to path.
+
+    Unlike fnmatch, `*` stops at a slash and skips dotfiles. With below, also
+    true when pattern expands to a directory above path.
+    """
+    globs = pattern.rstrip(os.sep).split(os.sep)
+    parts = path.split(os.sep)
+    if len(globs) > len(parts) or (len(globs) < len(parts) and not below):
+        return False
+    return all(
+        fnmatch(part, g) and (g.startswith(".") or not part.startswith("."))
+        for g, part in zip(globs, parts)
+    )
+
+
+def searched_secret(directory, secrets):
+    """Return a protected file that searching directory would read, or None."""
+    for path in secrets:
+        if glob_covers(directory, path, below=True):
+            return path
     for pattern in SENSITIVE_PATTERNS:
-        pattern_simple = pattern.replace("*", "").replace("~/", "")
-        if pattern_simple in command:
-            return True
-    return False
+        if pattern.startswith("*/"):
+            path = os.path.join(directory, pattern[2:])
+            if is_readable_secret(path):
+                return path
+    return None
+
+
+# What a `*` in a sensitive pattern can stand for in command text: anything
+# that does not end a shell word.
+SHELL_WORD = r"[^\s'\";|&<>()]*"
+
+# Search tools that descend into directories without being asked to, those
+# that need a flag for it, and commands that run the command after them.
+RECURSIVE_SEARCH = {"rg", "ag", "ack"}
+FLAGGED_SEARCH = {"grep", "egrep", "fgrep", "zgrep", "ugrep"}
+RECURSIVE_FLAG = re.compile(
+    r"-[A-Za-z]*[rR]|--(dereference-)?recursive$|--directories=recurse$"
+)
+COMMAND_PREFIX = re.compile(r"(sudo|command|env|time|nice|nohup|xargs|\w+=.*)$")
+
+
+def mentions_pattern(command, pattern):
+    """True if command's text contains a path that matches pattern."""
+    text = pattern[2:] if pattern.startswith("~/") else pattern
+    literals = map(re.escape, text.strip("*").split("*"))
+    return re.search(SHELL_WORD.join(literals), command) is not None
+
+
+def split_command(command):
+    """Yield (words, piped) for each simple command in a shell command line.
+
+    Redirections are dropped; piped is true if a pipe feeds the command.
+    """
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&()<>`\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        # Unbalanced quote, such as an apostrophe in a heredoc.
+        tokens = re.findall(r"[;|&()<>`\n]+|[^\s;|&()<>`'\"]+", command)
+
+    words, piped, redirected = [], False, False
+    for token in tokens:
+        if token.strip(";|&()<>`\n"):
+            if not redirected:
+                words.append(token)
+            redirected = False
+        elif "<" in token or ">" in token:
+            redirected = True
+        elif token:
+            yield words, piped
+            words, redirected = [], False
+            piped = token.strip("\n") in ("|", "|&")
+    yield words, piped
+
+
+def recursive_search_paths(words, piped, cwd):
+    """Paths that a recursive search command reads; [] for other commands."""
+    while words and COMMAND_PREFIX.match(words[0]):
+        words = words[1:]
+    if not words:
+        return []
+
+    name = os.path.basename(words[0])
+    flags = [w for w in words[1:] if w.startswith("-")]
+    if name not in RECURSIVE_SEARCH and not (
+        name in FLAGGED_SEARCH and any(map(RECURSIVE_FLAG.match, flags))
+    ):
+        return []
+
+    # The search pattern is an operand too, but it rarely names a path.
+    operands = [
+        resolve_path(os.path.expandvars(w), cwd)
+        for w in words[1:]
+        if not w.startswith("-")
+    ]
+    paths = [p for p in operands if glob.has_magic(p) or os.path.exists(p)]
+    return paths or ([] if piped else [cwd])
+
+
+def check_bash_command(command, cwd):
+    """Return why command must be blocked, or None to allow it."""
+    if any(mentions_pattern(command, p) for p in SENSITIVE_PATTERNS):
+        return "Bash command accessing sensitive file"
+
+    secrets = existing_secrets()
+    for words, piped in split_command(command):
+        if words and words[0] in ("cd", "pushd"):
+            target = words[1] if len(words) > 1 else "~"
+            cwd = resolve_path(os.path.expandvars(target), cwd)
+            continue
+        for word in set(words):
+            pattern = resolve_path(os.path.expandvars(word), cwd)
+            for path in secrets:
+                if glob_covers(pattern, path):
+                    return f"{word} refers to sensitive file {path}"
+        for directory in recursive_search_paths(words, piped, cwd):
+            path = searched_secret(directory, secrets)
+            if path:
+                return search_reason(path)
+    return None
+
+
+def search_reason(path):
+    return f"Search would read sensitive file {path}; search a narrower path"
 
 
 def main():
@@ -238,6 +397,7 @@ def main():
 
     tool_name = hook_input.get("tool_name", "")
     tool_input = hook_input.get("tool_input", {})
+    cwd = hook_input.get("cwd") or os.getcwd()
     file_path = None
 
     # Extract file path
@@ -245,14 +405,19 @@ def main():
         file_path = tool_input.get("file_path")
     elif tool_name == "Bash":
         command = tool_input.get("command", "")
-        if check_bash_command(hook_input, command):
-            log_block(hook_input, command, "Bash command accessing sensitive file")
+        reason = check_bash_command(command, cwd)
+        if reason:
+            log_block(hook_input, command, reason)
             sys.exit(2)
-    elif tool_name in ["Grep", "Glob"]:
+    elif tool_name == "Grep":
+        file_path = tool_input.get("path") or cwd
+    elif tool_name == "Glob":
         file_path = tool_input.get("path", "")
 
     # Check file path
     if file_path:
+        file_path = resolve_path(file_path, cwd)
+
         # Check safe patterns first
         if is_safe_path(file_path):
             sys.exit(0)
@@ -275,6 +440,13 @@ def main():
         if is_sensitive_path(file_path):
             log_block(hook_input, file_path, "Contains sensitive credentials or keys")
             sys.exit(2)
+
+        # Grep reads everything below a directory. Glob only lists names.
+        if tool_name == "Grep":
+            secret = searched_secret(file_path, existing_secrets())
+            if secret:
+                log_block(hook_input, file_path, search_reason(secret))
+                sys.exit(2)
 
     sys.exit(0)
 

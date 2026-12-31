@@ -74,7 +74,7 @@ def print_section(title):
 
 # Resolve the in-repo hook script. The hook is invoked by Claude Code
 # directly from the repo (no deployed copy), so this is also where the
-# "installed" command in ~/.claude.json points.
+# "installed" command in ~/.claude/settings.json points.
 HOOK_SCRIPT_SOURCE = (
     Path(__file__).resolve().parent / "agent-hooks" / "security-read-blocker.py"
 )
@@ -87,21 +87,18 @@ def get_hook_script():
     return None
 
 
-def is_security_hook_installed():
-    """True if ~/.claude.json contains a security-read-blocker hook entry."""
-    config_file = Path.home() / ".claude.json"
-    if not config_file.exists():
-        return False
+def registered_hook_command(config_file):
+    """Return the security hook's command in a Claude Code config, or None."""
     try:
-        with open(config_file, "r") as f:
+        with open(config_file, "r", encoding="utf-8") as f:
             config = json.load(f)
-    except Exception:
-        return False
+    except (OSError, ValueError):
+        return None
     for entry in config.get("hooks", {}).get("PreToolUse", []):
         for hook in entry.get("hooks", []):
             if "security-read-blocker.py" in hook.get("command", ""):
-                return True
-    return False
+                return hook["command"]
+    return None
 
 
 # Session-level temp dir for the hook's log file. The hook reads
@@ -447,6 +444,214 @@ def test_hook_script_whitelist():
             )
     finally:
         os.unlink(temp_env)
+
+
+# Files created in the throwaway home that check_hook() runs against.
+FAKE_HOME_FILES = [
+    ".arcrc",
+    ".cargo/credentials.toml",
+    ".claude/.credentials.json",
+    ".claude/projects/p/session.jsonl",
+    ".codex/auth.json",
+    ".config/gcloud/application_default_credentials.json",
+    ".config/gh/config.yml",
+    ".config/gh/hosts.yml",
+    ".config/git/credentials",
+    ".config/nvim/init.lua",
+    ".local/bin/pernosco-submit",
+    ".local/share/keyrings/login.keyring",
+    ".mozbuild/moz-phab/moz-phab.log",
+    ".mozilla/firefox/abc.default/key4.db",
+    ".ssh/config",
+    ".ssh/server.pem",
+    "project/src/main.py",
+]
+
+
+def check_hook(description, cases, extra_env=None):
+    """Run the hook on (blocked, tool, argument[, cwd]) cases as one test.
+
+    The hook runs with a throwaway home, so results never depend on which
+    credentials this machine has. `~` in argument and cwd means that home;
+    cwd defaults to ~/project.
+    """
+    global TESTS_RUN
+    TESTS_RUN += 1
+
+    hook_script = get_hook_script()
+    if hook_script is None:
+        print_skip("Hook script not found (neither installed nor in-repo)")
+        return
+
+    key = {"Bash": "command", "Read": "file_path", "Grep": "path", "Glob": "path"}
+    wrong = []
+    with tempfile.TemporaryDirectory() as home:
+        for name in FAKE_HOME_FILES:
+            path = Path(home, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x\n")
+        env = hook_env({"HOME": home, "USERPROFILE": home})
+        for name, value in (extra_env or {}).items():
+            env[name] = value.replace("~", home)
+
+        for blocked, tool, argument, *rest in cases:
+            cwd = rest[0] if rest else "~/project"
+            hook_input = {
+                "tool_name": tool,
+                "tool_input": {} if argument is None else {key[tool]: argument},
+                "session_id": "test-session",
+                "cwd": cwd.replace("~", home),
+            }
+            result = subprocess.run(
+                [sys.executable, str(hook_script)],
+                input=json.dumps(hook_input),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+            )
+            if result.returncode != (2 if blocked else 0):
+                wanted = "block" if blocked else "allow"
+                wrong.append(
+                    f"should {wanted} {tool} {argument!r} in {cwd}, "
+                    f"got exit {result.returncode} {result.stderr[-300:]}"
+                )
+
+    if wrong:
+        print_fail(f"{description}: " + "; ".join(wrong))
+    else:
+        print_pass(description)
+
+
+def test_blocks_added_credential_files():
+    """Credential files under ~/.config, ~/.local/share and the agents' own."""
+    paths = [
+        "~/.config/git/credentials",
+        "~/.local/share/keyrings/login.keyring",
+        "~/.cargo/credentials.toml",
+        "~/.claude/.credentials.json",
+        "~/.codex/auth.json",
+        "~/AppData/Roaming/.arcrc",
+    ]
+    check_hook(
+        "Hook blocks git, keyring, cargo and agent credentials",
+        [(True, "Read", p) for p in paths]
+        + [(True, "Bash", f"cat {p}") for p in paths]
+        + [
+            (False, "Read", "~/.config/nvim/init.lua"),
+            (False, "Read", "~/.config/gh/config.yml"),
+            (False, "Read", "~/.claude/projects/p/session.jsonl"),
+            (False, "Bash", "cat ~/.config/nvim/init.lua"),
+        ],
+    )
+
+
+def test_bash_honors_pattern_wildcards():
+    """A `*` in a sensitive pattern matches text in a Bash command."""
+    check_hook(
+        "Bash check honors wildcards in the sensitive patterns",
+        [
+            (True, "Bash", "cat ~/.config/gcloud/application_default_credentials.json"),
+            (True, "Bash", "cat ~/.ssh/server.pem"),
+            (True, "Bash", "cat $HOME/.ssh/work_ed25519"),
+            (True, "Bash", "jq . ~/.gcp/service.json"),
+            (True, "Bash", "cp ~/.mozilla/firefox/abc.default/key4.db /tmp"),
+            # The wildcard must not run on into the next word.
+            (False, "Bash", "cat ~/.ssh/config other.pem"),
+            (False, "Bash", "ls ~/.gcp/ && cat package.json"),
+        ],
+    )
+
+
+def test_bash_resolves_command_paths():
+    """Words in a command are resolved as the shell would, then compared."""
+    check_hook(
+        "Bash check resolves wildcards and relative paths in the command",
+        [
+            (True, "Bash", "cat ~/.config/gh/*"),
+            (True, "Bash", "cat ~/.config/*/*.yml"),
+            (True, "Bash", "cat ~/.arc*"),
+            (True, "Bash", "cat *.pem", "~/.ssh"),
+            (True, "Bash", "echo it's; cat ~/.arc*"),  # unbalanced quote
+            (True, "Bash", "cd ~/.config/gh && cat hosts.yml"),
+            (True, "Bash", "cat hosts.yml", "~/.config/gh"),
+            (False, "Bash", "cat ~/.config/nvim/*"),
+            (False, "Bash", "ls ~/*"),  # a shell `*` skips dotfiles
+            (False, "Bash", "cat src/*.py"),
+        ],
+    )
+
+
+def test_grep_blocks_directories_with_secrets():
+    """Grep reads what is below its path; Glob only lists names."""
+    check_hook(
+        "Grep is blocked above a protected file, Glob is not",
+        [
+            (True, "Grep", "~/.config/gh"),
+            (True, "Grep", "~/.config/"),
+            (True, "Grep", "~"),
+            (True, "Grep", "~/.local/bin"),
+            (True, "Grep", "~/project/../.config"),
+            (True, "Grep", "gh", "~/.config"),
+            (True, "Grep", None, "~/.config"),
+            (False, "Grep", None),
+            (False, "Grep", "~/.config/nvim"),
+            (False, "Grep", "~/.claude/projects"),
+            (False, "Grep", "~/.mozbuild"),
+            (False, "Glob", "~/.config"),
+        ],
+    )
+
+
+def test_bash_recursive_search():
+    """Recursive searches in Bash get the same directory check as Grep."""
+    check_hook(
+        "Recursive grep and rg are blocked above a protected file",
+        [
+            (True, "Bash", "grep -r token ~/.config"),
+            (True, "Bash", "grep -rnE 'token|secret' 2>/dev/null $HOME/.config"),
+            (True, "Bash", "cd /tmp && sudo grep --recursive x ~/.config | head"),
+            (True, "Bash", "rg token ~/.conf*"),
+            (True, "Bash", "rg token", "~/.config"),
+            (True, "Bash", "find . | xargs rg token ~/.config"),
+            (True, "Bash", "cd ~/.config && rg token"),
+            (False, "Bash", "cd ~/project && rg main", "~"),
+            (False, "Bash", "cd $UNSET_DIR/x && rg main", "~"),
+            (False, "Bash", "grep -r token ~/.config/nvim"),
+            (False, "Bash", "grep token ~/.config"),
+            (False, "Bash", "grep -r main src"),
+            (False, "Bash", "rg main"),
+            (False, "Bash", "ps aux | rg firefox", "~"),
+            (False, "Bash", "which rg; ls ~/.config", "~"),
+        ],
+    )
+
+
+def test_moz_phab_token():
+    """moz-phab keeps its Phabricator API token in ~/.arcrc."""
+    check_hook(
+        "Hook blocks reading moz-phab's token from ~/.arcrc",
+        [
+            (True, "Read", "~/.arcrc"),
+            (True, "Grep", "~/.arcrc"),
+            (True, "Grep", "~"),
+            (True, "Bash", "jq -r '.hosts[].token' ~/.arcrc"),
+            (True, "Bash", "cat .arcrc", "~"),
+            (True, "Bash", "head ~/.a*"),
+            (True, "Bash", "grep -rh token ~"),
+            (False, "Bash", "moz-phab patch D1 --raw"),
+            (False, "Bash", "tail ~/.mozbuild/moz-phab/moz-phab.log"),
+        ],
+    )
+
+
+def test_whitelist_applies_to_directory_search():
+    """A whitelisted secret no longer blocks a search above it."""
+    check_hook(
+        "Whitelisted files do not block a search above them",
+        [(False, "Grep", "~/.config/gh"), (True, "Grep", "~/.config/git")],
+        {"DOTFILES_CLAUDE_SECURITY_WHITELIST": "~/.config/gh/hosts.yml"},
+    )
 
 
 # =============================================================================
@@ -798,99 +1003,79 @@ def test_setup_show_security_log():
 # =============================================================================
 
 
-def test_hook_installation_creates_files():
-    """Test that installation registers the hook in ~/.claude.json."""
-    print_section("Test Suite 4: Hook Installation and Merging")
+def test_hook_registered_on_this_machine():
+    """Test that this machine's hook is where Claude Code looks for it."""
+    print_section("Test Suite 4: Hook Installation")
     global TESTS_RUN
     TESTS_RUN += 1
 
-    if is_security_hook_installed():
-        print_pass("Security hook is registered in ~/.claude.json")
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+    if registered_hook_command(Path(config_dir) / "settings.json"):
+        print_pass("Security hook is registered in Claude Code's settings.json")
+    elif registered_hook_command(Path.home() / ".claude.json"):
+        print_fail(
+            "Hook is only in ~/.claude.json, which Claude Code ignores; "
+            "re-run `setup.py --claude-security`"
+        )
     else:
         print_skip("Hook not installed (run `setup.py --claude-security` first)")
 
 
-def test_hook_installation_backs_up_config():
-    """Test that installation backs up ~/.claude.json."""
+def test_registered_command_blocks():
+    """Install into a throwaway home and run the registered command.
+
+    test_setup.py's TestClaudeSecurity covers what the installer writes;
+    this checks that a shell can run it.
+    """
     global TESTS_RUN
     TESTS_RUN += 1
 
-    if not is_security_hook_installed():
-        print_skip("Hook not installed; backup check is post-install only")
-        return
-
-    backup_file = Path.home() / ".claude.json.backup-claude-security"
-
-    if backup_file.exists():
-        print_pass("Installation creates backup: ~/.claude.json.backup-claude-security")
-    else:
-        print_fail("Installation should create config backup")
-
-
-def test_hook_merges_with_existing_hooks():
-    """Test that installation merges with existing hooks (non-destructive)."""
-    global TESTS_RUN
-    TESTS_RUN += 1
-
-    if not is_security_hook_installed():
-        print_skip("Hook not installed; merge check is post-install only")
-        return
-
-    config_file = Path.home() / ".claude.json"
-
-    if not config_file.exists():
-        print_skip("~/.claude.json not present; nothing to verify")
-        return
-
-    try:
-        with open(config_file, "r") as f:
-            config = json.load(f)
-
-        # Check if security hook exists
-        if "hooks" in config and "PreToolUse" in config["hooks"]:
-            security_hook_found = False
-            for entry in config["hooks"]["PreToolUse"]:
-                hooks = entry.get("hooks", [])
-                for hook in hooks:
-                    if "security-read-blocker.py" in hook.get("command", ""):
-                        security_hook_found = True
-                        break
-
-            if security_hook_found:
-                print_pass("Security hook properly merged into ~/.claude.json")
-            else:
-                print_fail("Security hook not found in ~/.claude.json")
+    with tempfile.TemporaryDirectory() as home:
+        env = hook_env({"HOME": home, "USERPROFILE": home})
+        env.pop("CLAUDE_CONFIG_DIR", None)
+        install = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import setup; setup.claude_security_init(setup.ChangeTracker())",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        command = registered_hook_command(Path(home, ".claude", "settings.json"))
+        if not command:
+            print_fail(f"Installer registered no hook: {install.stderr}")
+            return
+        result = subprocess.run(
+            command,
+            shell=True,
+            input=json.dumps(
+                {"tool_name": "Read", "tool_input": {"file_path": "~/.arcrc"}}
+            ),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        if result.returncode == 2:
+            print_pass("The command the installer registers blocks ~/.arcrc")
         else:
-            print_fail("No hooks section in ~/.claude.json")
-    except Exception as e:
-        print_fail(f"Config merge test failed: {e}")
+            print_fail(
+                f"Registered command should block, got exit {result.returncode}: "
+                f"{result.stderr}"
+            )
 
 
 # =============================================================================
-# Test Suite 5: Uninstallation
-# =============================================================================
-
-
-def test_uninstall_removes_only_security_hooks():
-    """Test that uninstall removes only security hooks (surgical removal)."""
-    print_section("Test Suite 5: Uninstallation")
-    global TESTS_RUN
-    TESTS_RUN += 1
-
-    # Surgical uninstall behavior is exercised by setup.py's
-    # --remove-claude-security flow rather than this destructive test.
-    # Skipping rather than failing keeps the suite green pre-install.
-    print_skip("Uninstall covered by setup.py integration; manual verification only")
-
-
-# =============================================================================
-# Test Suite 6: Cross-Platform Compatibility
+# Test Suite 5: Cross-Platform Compatibility
 # =============================================================================
 
 
 def test_hook_script_runs_on_current_platform():
     """Test that hook script runs on current platform."""
-    print_section("Test Suite 6: Cross-Platform Compatibility")
+    print_section("Test Suite 5: Cross-Platform Compatibility")
     global TESTS_RUN
     TESTS_RUN += 1
 
@@ -927,13 +1112,13 @@ def test_hook_script_runs_on_current_platform():
 
 
 # =============================================================================
-# Test Suite 7: Documentation
+# Test Suite 6: Documentation
 # =============================================================================
 
 
 def test_security_hooks_documentation_exists():
     """Test that SECURITY_HOOKS.md documentation exists."""
-    print_section("Test Suite 7: Documentation")
+    print_section("Test Suite 6: Documentation")
     global TESTS_RUN
     TESTS_RUN += 1
 
@@ -982,6 +1167,13 @@ def main():
     test_hook_script_blocks_bash_cat_ssh()
     test_hook_script_emergency_override()
     test_hook_script_whitelist()
+    test_blocks_added_credential_files()
+    test_bash_honors_pattern_wildcards()
+    test_bash_resolves_command_paths()
+    test_grep_blocks_directories_with_secrets()
+    test_bash_recursive_search()
+    test_moz_phab_token()
+    test_whitelist_applies_to_directory_search()
 
     # Test Suite 2: Logging
     test_logging_creates_log_file()
@@ -999,17 +1191,13 @@ def main():
     test_setup_show_security_log()
 
     # Test Suite 4: Installation
-    test_hook_installation_creates_files()
-    test_hook_installation_backs_up_config()
-    test_hook_merges_with_existing_hooks()
+    test_hook_registered_on_this_machine()
+    test_registered_command_blocks()
 
-    # Test Suite 5: Uninstallation
-    test_uninstall_removes_only_security_hooks()
-
-    # Test Suite 6: Cross-Platform
+    # Test Suite 5: Cross-Platform
     test_hook_script_runs_on_current_platform()
 
-    # Test Suite 7: Documentation
+    # Test Suite 6: Documentation
     test_security_hooks_documentation_exists()
     test_readme_mentions_claude_security()
 
