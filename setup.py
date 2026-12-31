@@ -118,6 +118,7 @@ def add_reminder(text):
     if text not in POST_SETUP_REMINDERS:
         POST_SETUP_REMINDERS.append(text)
 
+
 # Configuration paths loaded from config.sh
 CONFIG = None  # Lazy-loaded config dictionary
 
@@ -517,15 +518,12 @@ def link(source, target, tracker=None, missing_parent_hint=None):
 
     parent = os.path.dirname(target)
     if not os.path.isdir(parent):
-        print_warning(
-            "{} does not exist; skipping link {}".format(parent, target)
-        )
+        print_warning("{} does not exist; skipping link {}".format(parent, target))
         add_reminder(
             "{} was not linked because {} does not exist. {}".format(
                 target,
                 parent,
-                missing_parent_hint
-                or "Create it, then re-run setup.py for this step.",
+                missing_parent_hint or "Create it, then re-run setup.py for this step.",
             )
         )
         print_verbose("link() returning: None (target parent missing)")
@@ -1514,15 +1512,18 @@ def firefox_init(tracker=None):
         path = os.path.join(BASE_DIR, "mozilla", "firefox", "machrc")
         # ~/.mozbuild is created by `./mach bootstrap`, so on a fresh
         # machine it is absent; link() then warns and skips (None).
-        if link(
-            path,
-            machrc,
-            tracker,
-            missing_parent_hint=(
-                "Run `python3 setup.py --mozilla --mach-bootstrap <firefox dir>` "
-                "(or `./mach bootstrap` yourself, then re-run `--mozilla firefox`)."
-            ),
-        ) is False:
+        if (
+            link(
+                path,
+                machrc,
+                tracker,
+                missing_parent_hint=(
+                    "Run `python3 setup.py --mozilla --mach-bootstrap <firefox dir>` "
+                    "(or `./mach bootstrap` yourself, then re-run `--mozilla firefox`)."
+                ),
+            )
+            is False
+        ):
             return False
     else:
         # Existing regular file (e.g. created by `./mach bootstrap`).
@@ -2775,9 +2776,7 @@ def mach_bootstrap_cli_tools_init(tracker=None):
         "Not installed yet: {}".format(", ".join(missing)),
         remind="Run `python3 setup.py --mozilla --mach-bootstrap <firefox dir>` "
         "(or `./mach bootstrap`, answering yes to the agentic coding tools "
-        "question) to install: {}.".format(
-            ", ".join(missing)
-        ),
+        "question) to install: {}.".format(", ".join(missing)),
     )
     print_hint(
         "Recommended: run `./mach bootstrap` in your Firefox checkout and\n"
@@ -3835,8 +3834,7 @@ def show_setup_summary(results):
                 "\n"
                 + colors.OK
                 + "All requested steps ran, but some parts were skipped; "
-                "see Next steps below."
-                + colors.END
+                "see Next steps below." + colors.END
             )
         else:
             print("\n" + colors.OK + "All steps completed successfully!" + colors.END)

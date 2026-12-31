@@ -424,14 +424,14 @@ re-approval.
 ### Testing
 
 ```bash
-python3 test_security_hooks.py   # The script, both agents, and setup.py flags (31 tests)
+python3 test_security_hooks.py   # The script, both agents, and setup.py flags (32 tests)
 python3 -m unittest test_setup.TestClaudeSecurity test_setup.TestCodexSecurity  # Installers
 ```
 
 `test_security_hooks.py` covers:
 
 - Hook script behavior (15 tests)
-- Logging, including `--codex` mode (4 tests)
+- Logging, including `--codex` mode (5 tests)
 - setup.py integration (7 tests)
 - Hook installation (2 tests): this machine's registration, and running the
   registered command through a shell

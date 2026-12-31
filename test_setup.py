@@ -2160,8 +2160,9 @@ class TestMachBootstrap(unittest.TestCase):
     def setUp(self):
         self._saved = list(setup.POST_SETUP_REMINDERS)
         setup.POST_SETUP_REMINDERS[:] = []
-        self.addCleanup(lambda: setup.POST_SETUP_REMINDERS.__setitem__(
-            slice(None), self._saved))
+        self.addCleanup(
+            lambda: setup.POST_SETUP_REMINDERS.__setitem__(slice(None), self._saved)
+        )
 
     def _checkout(self, d):
         open(os.path.join(d, "mach"), "w").close()
@@ -2173,11 +2174,9 @@ class TestMachBootstrap(unittest.TestCase):
         self.assertEqual(len(setup.POST_SETUP_REMINDERS), 1)
 
     def test_declined_skips_with_reminder(self):
-        with tempfile.TemporaryDirectory() as d, patch(
-            "builtins.print"
-        ), patch.object(setup, "get_user_confirmation", return_value=False), patch(
-            "subprocess.run"
-        ) as run:
+        with tempfile.TemporaryDirectory() as d, patch("builtins.print"), patch.object(
+            setup, "get_user_confirmation", return_value=False
+        ), patch("subprocess.run") as run:
             self.assertIsNone(setup.mach_bootstrap_init(self._checkout(d)))
             run.assert_not_called()
         self.assertEqual(len(setup.POST_SETUP_REMINDERS), 1)
@@ -2189,7 +2188,9 @@ class TestMachBootstrap(unittest.TestCase):
             "subprocess.run", return_value=unittest.mock.Mock(returncode=0)
         ) as run:
             self.assertTrue(setup.mach_bootstrap_init(self._checkout(d)))
-        self.assertEqual(run.call_args[0][0][1:], [os.path.join(d, "mach"), "bootstrap"])
+        self.assertEqual(
+            run.call_args[0][0][1:], [os.path.join(d, "mach"), "bootstrap"]
+        )
         self.assertEqual(run.call_args[1]["cwd"], d)
         refresh.assert_called_once()
         self.assertEqual(setup.POST_SETUP_REMINDERS, [])
@@ -2214,11 +2215,14 @@ class TestMachBootstrap(unittest.TestCase):
     @patch("setup.tools_init", return_value=True)
     @patch("setup.firefox_init", return_value=True)
     @patch("setup.ensure_symlink_capability", return_value=True)
-    def test_bootstrap_runs_first_even_if_it_fails(self, _gate, ff, tools, rust, cli, pern):
+    def test_bootstrap_runs_first_even_if_it_fails(
+        self, _gate, ff, tools, rust, cli, pern
+    ):
         order = []
         ff.side_effect = lambda t: order.append("firefox") or True
         with patch.object(
-            setup, "mach_bootstrap_init",
+            setup,
+            "mach_bootstrap_init",
             side_effect=lambda d, t: order.append("bootstrap") or False,
         ), patch("builtins.print"):
             result = setup.mozilla_init(["cli-tools", "firefox"], None, "/x")
@@ -2585,7 +2589,9 @@ class TestMozillaCliTools(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = os.path.join(tmp, "node", "bin")
             os.makedirs(bin_dir)
-            with patch.dict(os.environ, {"MOZBUILD_STATE_PATH": tmp, "PATH": "/usr/bin"}):
+            with patch.dict(
+                os.environ, {"MOZBUILD_STATE_PATH": tmp, "PATH": "/usr/bin"}
+            ):
                 setup._augment_path_with_mozbuild_node()
                 parts = os.environ["PATH"].split(os.pathsep)
                 self.assertIn(bin_dir, parts)
@@ -2747,10 +2753,14 @@ class TestMozillaCliTools(unittest.TestCase):
         """Bootstrap may leave the binary only at <state dir>/<tool>/<tool>."""
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "state", "searchfox-cli"))
-            with open(os.path.join(tmp, "state", "searchfox-cli", "searchfox-cli"), "w"):
+            with open(
+                os.path.join(tmp, "state", "searchfox-cli", "searchfox-cli"), "w"
+            ):
                 pass
-            env = {"MOZBUILD_STATE_PATH": os.path.join(tmp, "state"),
-                   "CARGO_HOME": os.path.join(tmp, "nocargo")}
+            env = {
+                "MOZBUILD_STATE_PATH": os.path.join(tmp, "state"),
+                "CARGO_HOME": os.path.join(tmp, "nocargo"),
+            }
             with patch.dict(os.environ, env):
                 self.assertTrue(setup._cli_tool_present("searchfox-cli"))
                 self.assertFalse(setup._cli_tool_present("socorro-cli"))

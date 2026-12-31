@@ -744,6 +744,41 @@ def test_logging_prints_to_stderr():
         print_fail(f"Stderr test failed: {e}")
 
 
+def test_unwritable_log_still_blocks():
+    """Test that a log that cannot be written does not turn a block into a pass."""
+    global TESTS_RUN
+    TESTS_RUN += 1
+
+    hook_script = get_hook_script()
+    if hook_script is None:
+        print_skip("Hook script not found (neither installed nor in-repo)")
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        secret = Path(tmp, "app.env")
+        secret.write_text("API_KEY=x\n")
+        # No directory can be created below a regular file.
+        log_dir = secret / "logs"
+        result = subprocess.run(
+            [sys.executable, str(hook_script)],
+            input=json.dumps(
+                {"tool_name": "Read", "tool_input": {"file_path": str(secret)}}
+            ),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=hook_env({"DOTFILES_CLAUDE_SECURITY_LOG_DIR": str(log_dir)}),
+        )
+
+    if result.returncode == 2:
+        print_pass("Hook still blocks when its log cannot be written")
+    else:
+        print_fail(
+            f"Hook should block without a log, got exit {result.returncode}: "
+            f"{result.stderr[-300:]}"
+        )
+
+
 def codex_pre_tool_use(command):
     """A PreToolUse payload as Codex sends it for a shell command: every
     field its pre-tool-use.command.input schema requires."""
@@ -1178,6 +1213,7 @@ def main():
     # Test Suite 2: Logging
     test_logging_creates_log_file()
     test_logging_prints_to_stderr()
+    test_unwritable_log_still_blocks()
     test_codex_mode_logs_under_codex_home()
     test_codex_mode_allows_ordinary_commands()
 

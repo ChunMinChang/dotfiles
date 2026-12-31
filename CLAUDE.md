@@ -379,7 +379,7 @@ See [README.md](README.md#testing) for how to run tests.
 - `test_shell_utils.sh` - 27 tests (functions, git utils,
   Test Suite 6's guards against bash-isms that break zsh, and
   Test Suite 8's guards on the bootstrap-Node PATH entry)
-- `test_security_hooks.py` - 31 tests (security hooks, incl. `--codex`;
+- `test_security_hooks.py` - 32 tests (security hooks, incl. `--codex`;
   `check_hook()` runs cases against a throwaway home)
 - `test_prompt_colors.sh` - 22 tests (prompt colors; the 12 zsh
   assertions report as skipped, not failed, when zsh is absent)

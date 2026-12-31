@@ -175,7 +175,7 @@ def is_sensitive_env_file(file_path):
         with open(expanded, "r") as f:
             content = f.read().upper()
             return any(keyword in content for keyword in SENSITIVE_KEYWORDS)
-    except:
+    except (OSError, ValueError):  # ValueError: not valid text
         return False
 
 
@@ -198,8 +198,6 @@ def is_whitelisted(file_path):
 
 def log_block(hook_input, file_path, reason):
     """Log blocked access."""
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-
     entry = {
         "timestamp": datetime.now().isoformat(),
         "tool_name": hook_input.get("tool_name", "Unknown"),
@@ -209,10 +207,12 @@ def log_block(hook_input, file_path, reason):
         "cwd": hook_input.get("cwd", "Unknown"),
     }
 
+    # An error here must not escape: any exit code but 2 allows the read.
     try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(LOG_FILE, "a") as f:
             f.write(json.dumps(entry) + "\n")
-    except:
+    except OSError:
         pass
 
     sys.stderr.write(f"\n{'='*60}\n")
@@ -224,9 +224,9 @@ def log_block(hook_input, file_path, reason):
     sys.stderr.write(f"Reason:   {reason}\n")
     sys.stderr.write(f"Session:  {entry['session_id']}\n")
     sys.stderr.write(f"Directory: {entry['cwd']}\n")
-    sys.stderr.write(f"\nThis access was blocked to protect sensitive credentials.\n")
+    sys.stderr.write("\nThis access was blocked to protect sensitive credentials.\n")
     sys.stderr.write(f"Log file: {LOG_FILE}\n")
-    sys.stderr.write(f"\nTo override (use with extreme caution):\n")
+    sys.stderr.write("\nTo override (use with extreme caution):\n")
     sys.stderr.write(f"  export {DISABLE_ENV}=true\n")
     sys.stderr.write(f"{'='*60}\n\n")
 
@@ -392,7 +392,7 @@ def main():
     # Parse input
     try:
         hook_input = json.loads(sys.stdin.read())
-    except:
+    except ValueError:
         sys.exit(0)
 
     tool_name = hook_input.get("tool_name", "")
